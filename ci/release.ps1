@@ -14,8 +14,6 @@ $releaseCommitFiles = @(
 )
 $git = Get-Command git -ErrorAction SilentlyContinue
 if (-not $git) { throw 'Git is required to commit and push the updater manifest before publishing.' }
-$branch = (& $git.Source -C $projectRoot branch --show-current).Trim()
-if ($LASTEXITCODE -ne 0 -or $branch -ne 'main') { throw "Release publishing must run from the main branch (current: '$branch')." }
 & $git.Source -C $projectRoot diff --cached --quiet
 if ($LASTEXITCODE -ne 0) { throw 'The Git index has staged changes. Commit or unstage them before running the release script.' }
 $originalHead = (& $git.Source -C $projectRoot rev-parse HEAD).Trim()
@@ -133,6 +131,9 @@ $savedCredentials = @{
 }
 
 $tag = "v$($currentVersion.version)"
+if ($env:GITHUB_REF -cne "refs/tags/$tag") {
+    throw "The pushed tag must match version.json: $tag."
+}
 $releaseName = "NodeSend $tag"
 $targets = @('github', 'gitcode')
 $clients = @{}
@@ -176,7 +177,7 @@ if ($updateNotes -cne $gitcodeNotes) {
     throw 'GitHub and GitCode release descriptions produce different update notes. Synchronize both release descriptions before building.'
 }
 if ([string]::IsNullOrWhiteSpace($updateNotes)) {
-    throw "No new release-note entries were found in the $($currentVersion.version) changelog section."
+    $updateNotes = $notes
 }
 Write-Output 'New updater notes:'
 $updateNotes -split '\r?\n' | ForEach-Object { Write-Output "  $_" }
@@ -184,6 +185,7 @@ $updateNotes -split '\r?\n' | ForEach-Object { Write-Output "  $_" }
 Write-Output 'Checking the remote main branches before building.'
 $originHead = Get-RemoteMainHead 'origin' $originalHead
 $gitcodeHead = Get-RemoteMainHead 'gitcode' $originalHead
+if ($originHead -ne $originalHead) { throw 'The release tag must point to the current GitHub main tip.' }
 
 $githubLatestTag = if ($clients.github.LatestRelease) { [string]$clients.github.LatestRelease.tag_name } else { '' }
 $gitcodeLatestTag = if ($clients.gitcode.LatestRelease) { [string]$clients.gitcode.LatestRelease.tag_name } else { '' }
@@ -395,14 +397,14 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not verify the staged release metadata f
 $unexpectedStagedFiles = @($stagedFiles | Where-Object { $_ -notin $releaseCommitFiles })
 if ($unexpectedStagedFiles.Count -gt 0) { throw "Unexpected staged files: $($unexpectedStagedFiles -join ', ')" }
 & $git.Source -C $projectRoot diff --cached --quiet
-if ($LASTEXITCODE -eq 0) { throw 'No release metadata changes were staged; refusing to amend an unchanged commit.' }
-& $git.Source -C $projectRoot commit --amend --no-edit
-if ($LASTEXITCODE -ne 0) { throw 'Could not amend the current commit with the updater manifest and version metadata.' }
+if ($LASTEXITCODE -eq 0) { throw 'No release metadata changes were staged.' }
+& $git.Source -C $projectRoot commit -m "chore(release): update metadata for $tag"
+if ($LASTEXITCODE -ne 0) { throw 'Could not commit the updater manifest and version metadata.' }
 
-Write-Output 'Pushing the amended commit to GitHub and GitCode before publishing release assets.'
-& $git.Source -C $projectRoot push "--force-with-lease=refs/heads/main:$originHead" origin 'HEAD:refs/heads/main'
+Write-Output 'Pushing release metadata to GitHub and GitCode before publishing release assets.'
+& $git.Source -C $projectRoot push origin 'HEAD:refs/heads/main'
 if ($LASTEXITCODE -ne 0) { throw 'Could not push the amended release commit to GitHub; release publishing stopped.' }
-& $git.Source -C $projectRoot -c http.proxy= push "--force-with-lease=refs/heads/main:$gitcodeHead" gitcode 'HEAD:refs/heads/main'
+& $git.Source -C $projectRoot -c http.proxy= push gitcode 'HEAD:refs/heads/main'
 if ($LASTEXITCODE -ne 0) { throw 'Could not push the amended release commit to GitCode; release publishing stopped.' }
 }
 
@@ -411,12 +413,12 @@ foreach ($target in $targets) {
     if (-not $entry.NeedsCreate) { continue }
     if ($target -eq 'github') {
         $entry.Release = Send-JsonRequest $entry.Client 'POST' "$($entry.Base)/releases" @{
-            tag_name = $tag; target_commitish = 'main'; name = $releaseName; body = $notes;
+            tag_name = $tag; target_commitish = $originalHead; name = $releaseName; body = $notes;
             draft = $false; prerelease = $false
         }
     } else {
         $entry.Release = Send-JsonRequest $entry.Client 'POST' "$($entry.Base)/releases`?access_token=$($entry.Token)" @{
-            tag_name = $tag; target_commitish = 'main'; name = $releaseName; body = $notes;
+            tag_name = $tag; target_commitish = $originalHead; name = $releaseName; body = $notes;
             prerelease = $false
         }
     }

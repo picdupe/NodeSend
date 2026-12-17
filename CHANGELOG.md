@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.9] - 2026-12-17
+### Improved
+- Reworked direct transfers with in-memory write queues, resumable chunk tracking, and final manifest verification.
+- Tuned transfer concurrency and transport selection for different link speeds.
+- Build and publish Windows, Android, and Linux packages through CI.
+
+### Breaking changes
+- Transfer protocol v10 requires both peers to run a compatible version.
+
 ## [0.1.8] - 2026-11-17
 ### Added
 - Expanded the HTTP share browser with login, file search, upload, download, and WebDAV support.

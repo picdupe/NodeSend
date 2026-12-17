@@ -1,7 +1,9 @@
 name: Release NodeSend
 
-on:
-  workflow_dispatch:
+'on':
+  push:
+    tags:
+      - 'v*'
 
 permissions:
   contents: write
@@ -12,13 +14,16 @@ concurrency:
 
 jobs:
   release:
+    if: ${{ !github.event.deleted }}
     runs-on: windows-2022
+    outputs:
+      metadata_commit: ${{ steps.publish.outputs.metadata_commit }}
     timeout-minutes: 180
     steps:
-      - name: Check out main
+      - name: Check out the tagged commit
         uses: actions/checkout@v7
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -101,7 +106,17 @@ jobs:
           "NODESEND_KEY_PASSWORD=$env:ANDROID_KEY_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build and publish release from CI
+        id: publish
         shell: pwsh
         env:
           GIT_TERMINAL_PROMPT: '0'
-        run: ./ci/release.ps1
+        run: |
+          ./ci/release.ps1
+          "metadata_commit=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+
+  linux:
+    needs: release
+    uses: ./.github/workflows/linux-release.yml
+    with:
+      metadata_commit: ${{ needs.release.outputs.metadata_commit }}
+    secrets: inherit

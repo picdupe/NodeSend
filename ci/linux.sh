@@ -115,6 +115,8 @@ if path.exists():
         manifest["platforms"].update(platforms)
         if "android" in existing:
             manifest["android"] = existing["android"]
+        if "notes" in existing:
+            manifest["notes"] = existing["notes"]
         if "release_page_url" in existing:
             manifest["release_page_url"] = existing["release_page_url"]
         print(f"Merging updater manifest for existing version/build: {version}")
