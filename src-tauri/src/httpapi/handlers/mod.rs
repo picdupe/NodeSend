@@ -61,9 +61,18 @@ pub fn router(state: HttpState) -> Router {
         .route("/integration/share-url", get(integration::share_url));
 
     Router::new()
-        .route("/:share_name/dav", axum::routing::any(shares::browser_webdav_root))
-        .route("/:share_name/dav/", axum::routing::any(shares::browser_webdav_root))
-        .route("/:share_name/dav/*path", axum::routing::any(shares::browser_webdav_path))
+        .route(
+            "/:share_name/dav",
+            axum::routing::any(shares::browser_webdav_root),
+        )
+        .route(
+            "/:share_name/dav/",
+            axum::routing::any(shares::browser_webdav_root),
+        )
+        .route(
+            "/:share_name/dav/*path",
+            axum::routing::any(shares::browser_webdav_path),
+        )
         .route("/", get(shares::browser_root))
         .route("/:share_name", get(shares::browser_named_root))
         .route("/:share_name/login", post(shares::browser_named_login))

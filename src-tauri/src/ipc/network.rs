@@ -365,13 +365,7 @@ pub async fn set_network_settings(
     directory: String,
     policy: String,
 ) -> AppResult<()> {
-    set_network_settings_service(
-        network.inner().clone(),
-        name,
-        directory,
-        policy,
-    )
-    .await
+    set_network_settings_service(network.inner().clone(), name, directory, policy).await
 }
 
 pub(crate) async fn set_network_settings_service(

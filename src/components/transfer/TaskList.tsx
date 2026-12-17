@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import { transferAction, errorText } from '../../api/network';
 import type { TransferTask } from '../../types/network';
 import { Icon } from '../Icon';
-import { formatBytes, statusKeys, terminal } from './format';
+import { formatBytes, formatSpeed, statusKeys, terminal } from './format';
 import { formatTaskEvent, isHiddenLegacyTaskEvent } from './taskEvent';
 
 function isHiddenTaskEvent(value: string): boolean {
@@ -32,7 +32,7 @@ export function TaskList({ tasks, refresh, toolbarOnly = false, hideToolbar = fa
     {visible.map(task => { const known = task.total_bytes > 0; const percent = known ? Math.min(100, Math.max(0, task.completed_bytes / task.total_bytes * 100)) : 0; const peerOffline = task.status === 'remote_offline'; const connectionInterrupted = task.status === 'interrupted'; const canResume = ['paused', 'remote_paused', 'offline', 'failed'].includes(task.status) || (connectionInterrupted && task.direction === 'receive'); return <article className="surface task-card" key={task.id}>
       <div className="task-header"><span className={'task-icon ' + task.direction}><Icon name={task.direction === 'send' ? 'send' : 'receive'} /></span><div className="task-title"><h3>{task.direction === 'send' ? t('transfer:tasks.send') : t('transfer:tasks.receive')} {task.peer_name}</h3><p>{t('transfer:tasks.fileCount', { count: Math.max(0, task.file_count - task.directory_count) })}{task.directory_count > 0 ? ` · ${t('transfer:tasks.directoryCount', { count: task.directory_count })}` : ''}</p></div><span className={'badge ' + (task.status === 'completed' ? 'success' : task.status === 'failed' ? 'failure' : '')}>{t(`transfer:${statusKeys[task.status]}`)}</span></div>
       <progress max={100} value={Number(percent.toFixed(2))} aria-label={t('transfer:tasks.progress')} />
-      <div className="task-meta"><span>{formatBytes(task.completed_bytes)} / {known ? formatBytes(task.total_bytes) : '--'} · <span className="transfer-speed">{formatBytes(task.bytes_per_second ?? 0)}/s</span>{known ? ` · ${percent.toFixed(2)}%` : ''}{task.scan_complete ? '' : ` · ${t('transfer:tasks.scanning')}`}</span><span>{task.transport?.toUpperCase() ?? t('transfer:tasks.waitingConnection')}{task.transport ? ' · TLS 1.3' : ''}{task.verify_hash ? ' · SHA-256' : ''}</span></div>
+      <div className="task-meta"><span>{formatBytes(task.completed_bytes)} / {known ? formatBytes(task.total_bytes) : '--'} · <span className="transfer-speed">{formatSpeed(task.bytes_per_second ?? 0)}</span>{known ? ` · ${percent.toFixed(2)}%` : ''}</span><span>{task.transport?.toUpperCase() ?? t('transfer:tasks.waitingConnection')}{task.transport ? ' · TLS 1.3' : ''}{task.verify_hash ? ' · SHA-256' : ''}</span></div>
       {task.direction === 'receive' && task.status === 'transferring' && known && task.completed_bytes >= task.total_bytes && <div className="notice" role="status">{t('transfer:tasks.finishing')}</div>}
       {!connectionInterrupted && task.error && <div className="notice error">{errorText(task.error)}</div>}
       {task.status === 'partial_completed' && <div className="notice" role="status">{t('transfer:tasks.partialNotice', { count: task.abandoned_count ?? 0 })}</div>}

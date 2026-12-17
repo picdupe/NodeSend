@@ -107,7 +107,11 @@ async fn add_smb_share_to_groups(
             return Err(AppError::Conflict("SMB_USERNAME_PASSWORD_CONFLICT".into()));
         }
         let new_user = if let (Some(username), Some(_password)) = (username, password) {
-            !groups.get(key).expect("group checked above").users.contains_key(username)
+            !groups
+                .get(key)
+                .expect("group checked above")
+                .users
+                .contains_key(username)
         } else {
             false
         };
@@ -260,7 +264,9 @@ fn listener_ips(value: &str) -> AppResult<Vec<IpAddr>> {
         .filter(|ip| seen.insert(*ip))
         .collect::<Vec<_>>();
     if ips.is_empty() {
-        return Err(AppError::BadRequest("At least one bind IP is required".into()));
+        return Err(AppError::BadRequest(
+            "At least one bind IP is required".into(),
+        ));
     }
     Ok(ips)
 }
@@ -293,18 +299,16 @@ fn listener_group_covers(bind_key: &str, requested_ips: &[IpAddr]) -> bool {
 #[cfg(target_os = "windows")]
 fn tcp_listener_owner(port: u16) -> Option<String> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, slice};
-    use windows::{
-        Win32::{
-            Foundation::CloseHandle,
-            NetworkManagement::IpHelper::{
-                GetExtendedTcpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
-                TCP_TABLE_OWNER_PID_LISTENER,
-            },
-            Networking::WinSock::{AF_INET, AF_INET6},
-            System::Threading::{
-                OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-                PROCESS_QUERY_LIMITED_INFORMATION,
-            },
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        NetworkManagement::IpHelper::{
+            GetExtendedTcpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+            TCP_TABLE_OWNER_PID_LISTENER,
+        },
+        Networking::WinSock::{AF_INET, AF_INET6},
+        System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION,
         },
     };
 
@@ -366,8 +370,7 @@ fn tcp_listener_owner(port: u16) -> Option<String> {
             .map(|row| row.dwOwningPid)
     }
 
-    let pid = unsafe { find_ipv4_pid(port) }
-        .or_else(|| unsafe { find_ipv6_pid(port) })?;
+    let pid = unsafe { find_ipv4_pid(port) }.or_else(|| unsafe { find_ipv6_pid(port) })?;
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
     let mut path = vec![0u16; 32_768];
     let mut length = path.len() as u32;
@@ -379,7 +382,9 @@ fn tcp_listener_owner(port: u16) -> Option<String> {
             &mut length,
         )
     };
-    unsafe { let _ = CloseHandle(process); }
+    unsafe {
+        let _ = CloseHandle(process);
+    }
     let executable = result.ok().map(|_| {
         OsString::from_wide(&path[..length as usize])
             .to_string_lossy()
@@ -398,8 +403,12 @@ fn tcp_listener_owner(_port: u16) -> Option<String> {
 
 fn log_port_conflict(port: u16, error: &std::io::Error) {
     match tcp_listener_owner(port) {
-        Some(owner) => tracing::warn!(port, %owner, %error, "Listener port is occupied; trying the next port"),
-        None => tracing::warn!(port, %error, "Listener port is occupied; owner could not be identified; trying the next port"),
+        Some(owner) => {
+            tracing::warn!(port, %owner, %error, "Listener port is occupied; trying the next port")
+        }
+        None => {
+            tracing::warn!(port, %error, "Listener port is occupied; owner could not be identified; trying the next port")
+        }
     }
 }
 
@@ -409,11 +418,7 @@ fn bind_socket_listener(ip: IpAddr, port: u16, ipv6_only: bool) -> std::io::Resu
     } else {
         socket2::Domain::IPV6
     };
-    let socket = socket2::Socket::new(
-        domain,
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )?;
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     if ip.is_ipv6() {
         socket.set_only_v6(ipv6_only)?;
     }
@@ -748,7 +753,9 @@ impl ProtocolManager {
         let smb_share_groups = self.smb_share_groups.lock().await;
         let smb_servers = self.smb_servers.lock().await;
         for (id, share) in self.smb_shares.lock().await.iter() {
-            let server = smb_share_groups.get(id).and_then(|key| smb_servers.get(key));
+            let server = smb_share_groups
+                .get(id)
+                .and_then(|key| smb_servers.get(key));
             let additional_servers = smb_servers
                 .values()
                 .filter(|group| group.share_ids.contains(id))
@@ -765,9 +772,9 @@ impl ProtocolManager {
                     server
                         .and_then(|group| group.service.error.try_lock().ok()?.clone())
                         .or_else(|| {
-                            additional_servers.iter().find_map(|group| {
-                                group.service.error.try_lock().ok()?.clone()
-                            })
+                            additional_servers
+                                .iter()
+                                .find_map(|group| group.service.error.try_lock().ok()?.clone())
                         })
                 }),
             });
@@ -777,7 +784,9 @@ impl ProtocolManager {
         let http_share_groups = self.http_share_groups.lock().await;
         let http_servers = self.http_servers.lock().await;
         for (id, (port, error)) in self.http_shares.lock().await.iter() {
-            let server = http_share_groups.get(id).and_then(|key| http_servers.get(key));
+            let server = http_share_groups
+                .get(id)
+                .and_then(|key| http_servers.get(key));
             let additional_servers = http_servers
                 .values()
                 .filter(|group| group.share_ids.contains(id))
@@ -794,9 +803,9 @@ impl ProtocolManager {
                     server
                         .and_then(|group| group.service.error.try_lock().ok()?.clone())
                         .or_else(|| {
-                            additional_servers.iter().find_map(|group| {
-                                group.service.error.try_lock().ok()?.clone()
-                            })
+                            additional_servers
+                                .iter()
+                                .find_map(|group| group.service.error.try_lock().ok()?.clone())
                         })
                 }),
             });
@@ -806,7 +815,9 @@ impl ProtocolManager {
         let ftp_share_groups = self.ftp_share_groups.lock().await;
         let ftp_servers = self.ftp_servers.lock().await;
         for (id, (port, error)) in self.ftp_status.lock().await.iter() {
-            let server = ftp_share_groups.get(id).and_then(|key| ftp_servers.get(key));
+            let server = ftp_share_groups
+                .get(id)
+                .and_then(|key| ftp_servers.get(key));
             let additional_servers = ftp_servers
                 .values()
                 .filter(|group| group.share_ids.contains(id))
@@ -823,9 +834,9 @@ impl ProtocolManager {
                     server
                         .and_then(|group| group.service.error.try_lock().ok()?.clone())
                         .or_else(|| {
-                            additional_servers.iter().find_map(|group| {
-                                group.service.error.try_lock().ok()?.clone()
-                            })
+                            additional_servers
+                                .iter()
+                                .find_map(|group| group.service.error.try_lock().ok()?.clone())
                         })
                 }),
             });
@@ -842,8 +853,7 @@ impl ProtocolManager {
                 "Third-party protocols do not support NodeSend trusted identity; use password access.".into(),
             ));
         }
-        if share.access_mode == AccessMode::Token
-            && !matches!(share.protocol, ShareProtocol::Http)
+        if share.access_mode == AccessMode::Token && !matches!(share.protocol, ShareProtocol::Http)
         {
             return Err(AppError::BadRequest(
                 "Token access is supported only for NodeSend and HTTP shares.".into(),
@@ -880,7 +890,9 @@ impl ProtocolManager {
                 })
                 .map(|(key, _)| key.clone());
             if let Some(matching_key) = matching_key {
-                let group = groups.get_mut(&matching_key).expect("matched FTP group exists");
+                let group = groups
+                    .get_mut(&matching_key)
+                    .expect("matched FTP group exists");
                 self.ftp_shares
                     .write()
                     .unwrap_or_else(|error| error.into_inner())
@@ -905,8 +917,14 @@ impl ProtocolManager {
             }
         };
         if let Some((group_key, port)) = joined {
-            self.ftp_share_groups.lock().await.insert(share.id.clone(), group_key);
-            self.ftp_status.lock().await.insert(share.id.clone(), (port, None));
+            self.ftp_share_groups
+                .lock()
+                .await
+                .insert(share.id.clone(), group_key);
+            self.ftp_status
+                .lock()
+                .await
+                .insert(share.id.clone(), (port, None));
             return Ok(port);
         }
         // FTP shares on different addresses can listen on the same port. Keep
@@ -928,7 +946,10 @@ impl ProtocolManager {
             let groups = self.ftp_servers.lock().await;
             let mut keys = Vec::new();
             let mut covered = HashSet::new();
-            for (key, group) in groups.iter().filter(|(_, group)| group.service.port == preferred_port) {
+            for (key, group) in groups
+                .iter()
+                .filter(|(_, group)| group.service.port == preferred_port)
+            {
                 let group_ips = listener_group_ips(&group.bind_key);
                 if listener_group_covers(&group.bind_key, &ips) {
                     keys.push(key.clone());
@@ -970,26 +991,35 @@ impl ProtocolManager {
                 .lock()
                 .await
                 .insert(share.id.clone(), covered_group_keys[0].clone());
-            self.ftp_status.lock().await.insert(share.id.clone(), (preferred_port, None));
+            self.ftp_status
+                .lock()
+                .await
+                .insert(share.id.clone(), (preferred_port, None));
             return Ok(preferred_port);
         }
-        let (reservation_ips, reservations, port, covered_group_keys) =
-            if uncovered_ips.len() < ips.len() {
-                match bind_tcp_listener_set(&uncovered_ips, preferred_port, false, FTP_COMMON_PORTS).await {
-                    Ok((reservations, port)) => {
-                        (uncovered_ips.clone(), reservations, port, covered_group_keys)
-                    }
-                    Err(_) => {
-                        let (reservations, port) =
-                            bind_tcp_listener_set(&ips, preferred_port, true, FTP_COMMON_PORTS).await?;
-                        (ips.clone(), reservations, port, Vec::new())
-                    }
+        let (reservation_ips, reservations, port, covered_group_keys) = if uncovered_ips.len()
+            < ips.len()
+        {
+            match bind_tcp_listener_set(&uncovered_ips, preferred_port, false, FTP_COMMON_PORTS)
+                .await
+            {
+                Ok((reservations, port)) => (
+                    uncovered_ips.clone(),
+                    reservations,
+                    port,
+                    covered_group_keys,
+                ),
+                Err(_) => {
+                    let (reservations, port) =
+                        bind_tcp_listener_set(&ips, preferred_port, true, FTP_COMMON_PORTS).await?;
+                    (ips.clone(), reservations, port, Vec::new())
                 }
-            } else {
-                let (reservations, port) =
-                    bind_tcp_listener_set(&ips, preferred_port, true, FTP_COMMON_PORTS).await?;
-                (ips.clone(), reservations, port, Vec::new())
-            };
+            }
+        } else {
+            let (reservations, port) =
+                bind_tcp_listener_set(&ips, preferred_port, true, FTP_COMMON_PORTS).await?;
+            (ips.clone(), reservations, port, Vec::new())
+        };
         drop(reservations);
         let shares = self.ftp_shares.clone();
         let auth_share_ids = Arc::new(RwLock::new(HashSet::from([share.id.clone()])));
@@ -1062,11 +1092,17 @@ impl ProtocolManager {
                 let mut all_ready = true;
                 for ip in &probe_ips {
                     let probe_ip = match ip {
-                        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                        IpAddr::V4(ip) if ip.is_unspecified() => {
+                            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                        }
+                        IpAddr::V6(ip) if ip.is_unspecified() => {
+                            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                        }
                         _ => *ip,
                     };
-                    if let Ok(mut stream) = TcpStream::connect(SocketAddr::new(probe_ip, port)).await {
+                    if let Ok(mut stream) =
+                        TcpStream::connect(SocketAddr::new(probe_ip, port)).await
+                    {
                         let mut greeting = [0; 128];
                         if let Ok(Ok(n)) = tokio::time::timeout(
                             Duration::from_millis(200),
@@ -1074,7 +1110,9 @@ impl ProtocolManager {
                         )
                         .await
                         {
-                            if String::from_utf8_lossy(&greeting[..n]).contains("NodeSend FTP ready") {
+                            if String::from_utf8_lossy(&greeting[..n])
+                                .contains("NodeSend FTP ready")
+                            {
                                 continue;
                             }
                         }
@@ -1107,13 +1145,21 @@ impl ProtocolManager {
         }
         let group_key = listener_group_key(&reservation_ips, port);
         let listener_bind_key = listener_group_key(&reservation_ips, 0);
-        self.ftp_servers.lock().await.insert(group_key.clone(), FtpGroup {
-            service: Running { cancel, task, port, error },
-            share_ids: HashSet::from([share.id.clone()]),
-            auth_share_ids,
-            bind_key: listener_bind_key,
-            port_explicit: share.port_explicit,
-        });
+        self.ftp_servers.lock().await.insert(
+            group_key.clone(),
+            FtpGroup {
+                service: Running {
+                    cancel,
+                    task,
+                    port,
+                    error,
+                },
+                share_ids: HashSet::from([share.id.clone()]),
+                auth_share_ids,
+                bind_key: listener_bind_key,
+                port_explicit: share.port_explicit,
+            },
+        );
         if !covered_group_keys.is_empty() {
             let mut groups = self.ftp_servers.lock().await;
             for key in &covered_group_keys {
@@ -1127,21 +1173,33 @@ impl ProtocolManager {
                 }
             }
         }
-        self.ftp_share_groups
+        self.ftp_share_groups.lock().await.insert(
+            share.id.clone(),
+            covered_group_keys.first().cloned().unwrap_or(group_key),
+        );
+        self.ftp_status
             .lock()
             .await
-            .insert(share.id.clone(), covered_group_keys.first().cloned().unwrap_or(group_key));
-        self.ftp_status.lock().await.insert(share.id.clone(), (port, None));
+            .insert(share.id.clone(), (port, None));
         Ok(port)
     }
 
     async fn start_smb(&self, share: &ShareConfig) -> AppResult<u16> {
-        let username = (share.access_mode == AccessMode::Password)
-            .then(|| share.access_username.as_deref().unwrap_or_default().to_owned());
+        let username = (share.access_mode == AccessMode::Password).then(|| {
+            share
+                .access_username
+                .as_deref()
+                .unwrap_or_default()
+                .to_owned()
+        });
         let password = (share.access_mode == AccessMode::Password)
             .then(|| share.access_token.as_deref().unwrap_or_default().to_owned());
         let ips = listener_ips(&share.bind_ips)?;
-        let requested_port = if share.requested_port == 0 { 445 } else { share.requested_port };
+        let requested_port = if share.requested_port == 0 {
+            445
+        } else {
+            share.requested_port
+        };
         let bind_key = listener_group_key(&ips, 0);
         let joined = {
             let mut groups = self.smb_servers.lock().await;
@@ -1172,7 +1230,10 @@ impl ProtocolManager {
             }
         };
         if let Some((group_key, port)) = joined {
-            self.smb_share_groups.lock().await.insert(share.id.clone(), group_key);
+            self.smb_share_groups
+                .lock()
+                .await
+                .insert(share.id.clone(), group_key);
             self.smb_shares.lock().await.insert(
                 share.id.clone(),
                 SmbShareStatus {
@@ -1200,12 +1261,23 @@ impl ProtocolManager {
             let groups = self.smb_servers.lock().await;
             let mut keys = Vec::new();
             let mut covered = HashSet::new();
-            for (key, group) in groups.iter().filter(|(_, group)| group.service.port == preferred_port) {
+            for (key, group) in groups
+                .iter()
+                .filter(|(_, group)| group.service.port == preferred_port)
+            {
                 let group_ips = listener_group_ips(&group.bind_key);
                 if listener_group_covers(&group.bind_key, &ips) {
-                    if let (Some(username), Some(password)) = (username.as_deref(), password.as_deref()) {
-                        if group.users.get(username).is_some_and(|existing| existing.password.as_str() != password) {
-                            return Err(AppError::Conflict("SMB_USERNAME_PASSWORD_CONFLICT".into()));
+                    if let (Some(username), Some(password)) =
+                        (username.as_deref(), password.as_deref())
+                    {
+                        if group
+                            .users
+                            .get(username)
+                            .is_some_and(|existing| existing.password.as_str() != password)
+                        {
+                            return Err(AppError::Conflict(
+                                "SMB_USERNAME_PASSWORD_CONFLICT".into(),
+                            ));
                         }
                     }
                     keys.push(key.clone());
@@ -1214,7 +1286,11 @@ impl ProtocolManager {
             }
             (keys, covered)
         };
-        let uncovered_ips = ips.iter().copied().filter(|ip| !covered_ips.contains(ip)).collect::<Vec<_>>();
+        let uncovered_ips = ips
+            .iter()
+            .copied()
+            .filter(|ip| !covered_ips.contains(ip))
+            .collect::<Vec<_>>();
         if uncovered_ips.is_empty() && !covered_group_keys.is_empty() {
             let mut groups = self.smb_servers.lock().await;
             add_smb_share_to_groups(
@@ -1226,14 +1302,26 @@ impl ProtocolManager {
             )
             .await?;
             drop(groups);
-            self.smb_share_groups.lock().await.insert(share.id.clone(), covered_group_keys[0].clone());
+            self.smb_share_groups
+                .lock()
+                .await
+                .insert(share.id.clone(), covered_group_keys[0].clone());
             self.smb_shares.lock().await.insert(
                 share.id.clone(),
-                SmbShareStatus { protocol_share_name: share.protocol_share_name.clone(), username: username.clone(), port: preferred_port, error: None },
+                SmbShareStatus {
+                    protocol_share_name: share.protocol_share_name.clone(),
+                    username: username.clone(),
+                    port: preferred_port,
+                    error: None,
+                },
             );
             return Ok(preferred_port);
         }
-        let mut attempt_ips = if uncovered_ips.len() < ips.len() { uncovered_ips.clone() } else { ips.clone() };
+        let mut attempt_ips = if uncovered_ips.len() < ips.len() {
+            uncovered_ips.clone()
+        } else {
+            ips.clone()
+        };
         let mut use_covered_groups = !covered_group_keys.is_empty();
         let mut attempt_port = preferred_port;
         let (servers, port) = loop {
@@ -1245,7 +1333,8 @@ impl ProtocolManager {
                 let mut builder = smb_server::SmbServer::builder()
                     .listen(SocketAddr::new(*ip, selected_port))
                     .netbios_name("NODESEND");
-                if let (Some(username), Some(password)) = (username.as_deref(), password.as_deref()) {
+                if let (Some(username), Some(password)) = (username.as_deref(), password.as_deref())
+                {
                     builder = builder.user(username, password);
                 }
                 let mut smb_share = smb_server::Share::new(&share.protocol_share_name, backend);
@@ -1261,7 +1350,10 @@ impl ProtocolManager {
                         servers.push(server);
                     }
                     Err(error)
-                        if matches!(error.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied) =>
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                        ) =>
                     {
                         log_port_conflict(selected_port, &error);
                         bind_error = Some(error);
@@ -1338,14 +1430,22 @@ impl ProtocolManager {
         let listener_ips = attempt_ips;
         let listener_bind_key = listener_group_key(&listener_ips, 0);
         let group_key = listener_group_key(&listener_ips, port);
-        self.smb_servers.lock().await.insert(group_key.clone(), SmbGroup {
-            service: Running { cancel, task, port, error },
-            share_ids: HashSet::from([share.id.clone()]),
-            configs,
-            users,
-            bind_key: listener_bind_key,
-            port_explicit: share.port_explicit,
-        });
+        self.smb_servers.lock().await.insert(
+            group_key.clone(),
+            SmbGroup {
+                service: Running {
+                    cancel,
+                    task,
+                    port,
+                    error,
+                },
+                share_ids: HashSet::from([share.id.clone()]),
+                configs,
+                users,
+                bind_key: listener_bind_key,
+                port_explicit: share.port_explicit,
+            },
+        );
         if use_covered_groups {
             let mut groups = self.smb_servers.lock().await;
             let result = add_smb_share_to_groups(
@@ -1362,10 +1462,14 @@ impl ProtocolManager {
                 return Err(error);
             }
         }
-        self.smb_share_groups
-            .lock()
-            .await
-            .insert(share.id.clone(), covered_group_keys.first().cloned().filter(|_| use_covered_groups).unwrap_or(group_key));
+        self.smb_share_groups.lock().await.insert(
+            share.id.clone(),
+            covered_group_keys
+                .first()
+                .cloned()
+                .filter(|_| use_covered_groups)
+                .unwrap_or(group_key),
+        );
         Ok(port)
     }
 
@@ -1379,13 +1483,19 @@ impl ProtocolManager {
                 .map_err(failure)??;
         let tree = Arc::new(RwLock::new(snapshot));
         let dav_handler = dav_server::DavHandler::builder()
-            .filesystem(Box::new(super::webdav_fs::GuardedFs::new(share.path_ref())?))
+            .filesystem(Box::new(super::webdav_fs::GuardedFs::new(
+                share.path_ref(),
+            )?))
             .locksystem(dav_server::memls::MemLs::new())
             .build_handler();
         let ips = listener_ips(&share.bind_ips)?;
         // Creation chooses 8193 in create_share_service. A zero port means
         // automatic selection from the same protocol's default start port.
-        let requested_port = if share.requested_port == 0 { 8193 } else { share.requested_port };
+        let requested_port = if share.requested_port == 0 {
+            8193
+        } else {
+            share.requested_port
+        };
         let bind_key = listener_group_key(&ips, 0);
         let joined = {
             let mut groups = self.http_servers.lock().await;
@@ -1397,7 +1507,9 @@ impl ProtocolManager {
                 })
                 .map(|(key, _)| key.clone());
             if let Some(matching_key) = matching_key {
-                let group = groups.get_mut(&matching_key).expect("matched HTTP group exists");
+                let group = groups
+                    .get_mut(&matching_key)
+                    .expect("matched HTTP group exists");
                 self.http_directory_trees
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1420,9 +1532,18 @@ impl ProtocolManager {
             }
         };
         if let Some((group_key, port, events)) = joined {
-            self.http_events.lock().await.insert(share.id.clone(), events);
-            self.http_share_groups.lock().await.insert(share.id.clone(), group_key);
-            self.http_shares.lock().await.insert(share.id.clone(), (port, None));
+            self.http_events
+                .lock()
+                .await
+                .insert(share.id.clone(), events);
+            self.http_share_groups
+                .lock()
+                .await
+                .insert(share.id.clone(), group_key);
+            self.http_shares
+                .lock()
+                .await
+                .insert(share.id.clone(), (port, None));
             return Ok(port);
         }
         let preferred_port = if share.port_explicit {
@@ -1441,7 +1562,10 @@ impl ProtocolManager {
             let groups = self.http_servers.lock().await;
             let mut keys = Vec::new();
             let mut covered = HashSet::new();
-            for (key, group) in groups.iter().filter(|(_, group)| group.service.port == preferred_port) {
+            for (key, group) in groups
+                .iter()
+                .filter(|(_, group)| group.service.port == preferred_port)
+            {
                 let group_ips = listener_group_ips(&group.bind_key);
                 if listener_group_covers(&group.bind_key, &ips) {
                     keys.push(key.clone());
@@ -1480,20 +1604,30 @@ impl ProtocolManager {
             }
             drop(groups);
             if let Some(events) = primary_events {
-                self.http_events.lock().await.insert(share.id.clone(), events);
+                self.http_events
+                    .lock()
+                    .await
+                    .insert(share.id.clone(), events);
                 self.http_share_groups
                     .lock()
                     .await
                     .insert(share.id.clone(), covered_group_keys[0].clone());
-                self.http_shares.lock().await.insert(share.id.clone(), (preferred_port, None));
+                self.http_shares
+                    .lock()
+                    .await
+                    .insert(share.id.clone(), (preferred_port, None));
                 return Ok(preferred_port);
             }
         }
-        let (listeners, listener_ips, port, covered_group_keys) = if uncovered_ips.len() < ips.len() {
+        let (listeners, listener_ips, port, covered_group_keys) = if uncovered_ips.len() < ips.len()
+        {
             match bind_tcp_listener_set(&uncovered_ips, preferred_port, false, &[]).await {
-                Ok((listeners, port)) => (listeners, uncovered_ips.clone(), port, covered_group_keys),
+                Ok((listeners, port)) => {
+                    (listeners, uncovered_ips.clone(), port, covered_group_keys)
+                }
                 Err(_) => {
-                    let (listeners, port) = bind_tcp_listener_set(&ips, preferred_port, true, &[]).await?;
+                    let (listeners, port) =
+                        bind_tcp_listener_set(&ips, preferred_port, true, &[]).await?;
                     (listeners, ips.clone(), port, Vec::new())
                 }
             }
@@ -1533,16 +1667,29 @@ impl ProtocolManager {
         let cancel = CancellationToken::new();
         let error = Arc::new(Mutex::new(None));
         let task = spawn_http_listeners(listeners, router, cancel.clone(), error.clone());
-        let events = self.http_events.lock().await.get(&share.id).cloned()
+        let events = self
+            .http_events
+            .lock()
+            .await
+            .get(&share.id)
+            .cloned()
             .expect("HTTP event state was inserted");
-        self.http_servers.lock().await.insert(group_key.clone(), HttpGroup {
-            service: Running { cancel, task, port, error },
-            share_ids: HashSet::from([share.id.clone()]),
-            allowed_share_ids,
-            events,
-            bind_key: listener_bind_key,
-            port_explicit: share.port_explicit,
-        });
+        self.http_servers.lock().await.insert(
+            group_key.clone(),
+            HttpGroup {
+                service: Running {
+                    cancel,
+                    task,
+                    port,
+                    error,
+                },
+                share_ids: HashSet::from([share.id.clone()]),
+                allowed_share_ids,
+                events,
+                bind_key: listener_bind_key,
+                port_explicit: share.port_explicit,
+            },
+        );
         if !covered_group_keys.is_empty() {
             let mut groups = self.http_servers.lock().await;
             for key in &covered_group_keys {
@@ -1557,11 +1704,14 @@ impl ProtocolManager {
                 }
             }
         }
-        self.http_share_groups
+        self.http_share_groups.lock().await.insert(
+            share.id.clone(),
+            covered_group_keys.first().cloned().unwrap_or(group_key),
+        );
+        self.http_shares
             .lock()
             .await
-            .insert(share.id.clone(), covered_group_keys.first().cloned().unwrap_or(group_key));
-        self.http_shares.lock().await.insert(share.id.clone(), (port, None));
+            .insert(share.id.clone(), (port, None));
         Ok(port)
     }
 }
@@ -1602,14 +1752,9 @@ impl unftp_core::auth::Authenticator for FtpAuth {
         let shares = super::repository::list_all(&self.app.db)
             .map_err(|_| AuthenticationError::BadPassword)?;
         let mut allowed_share_ids = Vec::new();
-        for share in shares
-            .into_iter()
-            .filter(|share| {
-                share_ids.contains(&share.id)
-                    && share.enabled
-                    && share.protocol == ShareProtocol::Ftp
-            })
-        {
+        for share in shares.into_iter().filter(|share| {
+            share_ids.contains(&share.id) && share.enabled && share.protocol == ShareProtocol::Ftp
+        }) {
             // FTP authenticates before it sends CWD/LIST, so the server cannot
             // use the URL path to select a share during USER/PASS. Bind the FTP
             // username to exactly one virtual share instead: password shares

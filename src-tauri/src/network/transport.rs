@@ -11,6 +11,7 @@ mod tests {
             writer: Box::new(tokio::io::BufWriter::with_capacity(4096, writer)),
             kind: "tcp",
             peer_id: "test".into(),
+            link_speed_bps: None,
             _endpoint: None,
             _connection: None,
         };
@@ -33,6 +34,8 @@ mod tests {
                     &Request::Chunk {
                         id: "test".into(),
                         index: 0,
+                        file: 0,
+                        offset: 0,
                         length: payload.len(),
                         sha256: None,
                     },
@@ -48,6 +51,29 @@ mod tests {
         .await
         .expect("buffered payload must reach receiver before awaiting ACK");
     }
+
+    #[tokio::test]
+    async fn hashing_reader_matches_sha256_of_payload() {
+        let payload = vec![42; 1024 * 1024 + 137];
+        let expected = format!("{:x}", Sha256::digest(&payload));
+        let (mut writer, mut receiver) = tokio::io::duplex(64 * 1024);
+        let mut received = vec![0; payload.len()];
+        let mut hasher = Sha256::new();
+
+        let read = async {
+            let mut reader = HashingReader {
+                inner: &mut receiver,
+                hasher: &mut hasher,
+            };
+            reader.read_exact(&mut received).await.unwrap();
+        };
+        let write = writer.write_all(&payload);
+        let (_, write_result) = tokio::join!(read, write);
+        write_result.unwrap();
+
+        assert_eq!(received, payload);
+        assert_eq!(format!("{:x}", hasher.finalize()), expected);
+    }
 }
 
 use super::{
@@ -61,9 +87,12 @@ use crate::{
     service::AppService,
     transfer::TransferService,
 };
+use sha2::{Digest, Sha256};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -76,16 +105,46 @@ pub struct Channel {
     pub writer: Box<dyn AsyncWrite + Unpin + Send>,
     pub kind: &'static str,
     pub peer_id: String,
+    pub link_speed_bps: Option<u64>,
     _endpoint: Option<quinn::Endpoint>,
     _connection: Option<quinn::Connection>,
 }
+
+/// Hash received payload bytes as the network reader fills the chunk buffer.
+/// This overlaps SHA-256 work with socket reads instead of adding a serial
+/// full-chunk hash pass after the payload has already arrived.
+struct HashingReader<'a> {
+    inner: &'a mut (dyn AsyncRead + Unpin + Send),
+    hasher: &'a mut Sha256,
+}
+
+impl AsyncRead for HashingReader<'_> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let filled_before = buf.filled().len();
+        let result = Pin::new(&mut *this.inner).poll_read(cx, buf);
+        if matches!(&result, Poll::Ready(Ok(()))) {
+            this.hasher.update(&buf.filled()[filled_before..]);
+        }
+        result
+    }
+}
+
 impl Channel {
+    pub fn quic_connection_stats(&self) -> Option<quinn::ConnectionStats> {
+        self._connection.as_ref().map(quinn::Connection::stats)
+    }
+
     pub async fn request(&mut self, r: &Request) -> AppResult<Response> {
         protocol::write_frame(&mut *self.writer, r).await?;
         let timeout = match r {
-            Request::Commit { .. }
-            | Request::RecoveryProbe { .. }
-            | Request::PrepareFile { .. } => crate::tuning::COMMIT_ACK_TIMEOUT,
+            Request::Commit { .. } | Request::RecoveryProbe { .. } => {
+                crate::tuning::COMMIT_ACK_TIMEOUT
+            }
             // 接收端按条处理清单，慢盘上可能远超默认 IO 超时。
             Request::Offer { .. }
             | Request::ManifestChunk { .. }
@@ -107,14 +166,20 @@ impl Channel {
         }
     }
     pub async fn chunk(&mut self, r: &Request, data: &[u8]) -> AppResult<Response> {
-        protocol::write_frame(&mut *self.writer, r).await?;
-        tokio::time::timeout(protocol::IO_TIMEOUT, async {
-            self.writer.write_all(data).await?;
-            self.writer.flush().await
-        })
-        .await
-        .map_err(|_| AppError::Other("Chunk write timed out".into()))??;
+        self.write_chunk(r, data).await?;
         self.response().await
+    }
+
+    /// Write a chunk request and payload without waiting for its ordered response.
+    /// Multiple calls may be pipelined on one bidirectional stream; responses are
+    /// read later in request order.
+    pub async fn write_chunk(&mut self, r: &Request, data: &[u8]) -> AppResult<()> {
+        protocol::write_frame_with_payload(&mut *self.writer, r, data).await
+    }
+
+    /// 发送不需要逐文件往返确认的结束标记；后续同连接请求可作为处理屏障。
+    pub async fn notify(&mut self, request: &Request) -> AppResult<()> {
+        protocol::write_frame(&mut *self.writer, request).await
     }
 }
 pub struct Listeners {
@@ -156,6 +221,7 @@ pub fn bind(app: &AppService, addr: SocketAddr) -> AppResult<Listeners> {
         if addr.is_ipv6() {
             udp.set_only_v6(false)?;
         }
+        configure_quic_udp_buffers(&udp);
         udp.set_nonblocking(true)?;
         udp.bind(&SocketAddr::new(addr.ip(), 0).into())?;
         let (endpoint, quic_port) = make_quic_endpoint(app, udp.into())?;
@@ -184,12 +250,38 @@ fn make_quic_endpoint(
     let port = endpoint.local_addr()?.port();
     Ok((endpoint, port))
 }
+
+fn configure_quic_udp_buffers(socket: &socket2::Socket) {
+    let size = crate::tuning::QUIC_UDP_SOCKET_BUFFER_SIZE;
+    if let Err(error) = socket.set_recv_buffer_size(size) {
+        tracing::warn!(%error, requested_bytes = size, "Could not enlarge the QUIC UDP receive buffer");
+    }
+    if let Err(error) = socket.set_send_buffer_size(size) {
+        tracing::warn!(%error, requested_bytes = size, "Could not enlarge the QUIC UDP send buffer");
+    }
+    match (socket.recv_buffer_size(), socket.send_buffer_size()) {
+        (Ok(receive_bytes), Ok(send_bytes)) => tracing::info!(
+            receive_bytes,
+            send_bytes,
+            "QUIC UDP socket buffers configured"
+        ),
+        (receive, send) => tracing::debug!(
+            ?receive,
+            ?send,
+            "Could not inspect the QUIC UDP socket buffers"
+        ),
+    }
+}
+
 fn quic_options() -> Arc<quinn::TransportConfig> {
     let mut config = quinn::TransportConfig::default();
     config.keep_alive_interval(Some(crate::tuning::QUIC_KEEPALIVE));
     config.max_idle_timeout(Some(crate::tuning::QUIC_IDLE_TIMEOUT.try_into().unwrap()));
     config.max_concurrent_bidi_streams(8u32.into());
     config.max_concurrent_uni_streams(0u32.into());
+    config.stream_receive_window(crate::tuning::QUIC_STREAM_RECEIVE_WINDOW.into());
+    config.receive_window(crate::tuning::QUIC_CONNECTION_RECEIVE_WINDOW.into());
+    config.send_window(crate::tuning::QUIC_SEND_WINDOW);
     Arc::new(config)
 }
 fn other(e: impl std::fmt::Display) -> AppError {
@@ -284,12 +376,14 @@ pub async fn connect(
     };
     let peer_id = tls::remember(app, secured.get_ref().1.peer_certificates().unwrap_or(&[]))?;
     tracing::info!(%address, peer_id = %peer_id, "Native TCP connection established");
+    let link_speed_bps = crate::network::link_speed::transmit_bps(address);
     let (reader, writer) = tokio::io::split(secured);
     Ok(Channel {
         reader: Box::new(reader),
         writer: Box::new(writer),
         kind: "tcp",
         peer_id,
+        link_speed_bps,
         _endpoint: None,
         _connection: None,
     })
@@ -300,14 +394,39 @@ async fn connect_quic(
     expected: Option<&str>,
 ) -> AppResult<Channel> {
     let addr = remote.socket(true)?;
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::new(
+    let link_speed_bps = crate::network::link_speed::transmit_bps(addr);
+    let local_addr = SocketAddr::new(
         if addr.is_ipv6() {
             IpAddr::V6(Ipv6Addr::UNSPECIFIED)
         } else {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         },
         0,
-    ))?;
+    );
+    let socket = socket2::Socket::new(
+        if local_addr.is_ipv6() {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        },
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .map_err(other)?;
+    if local_addr.is_ipv6() {
+        socket.set_only_v6(false).map_err(other)?;
+    }
+    configure_quic_udp_buffers(&socket);
+    socket.set_nonblocking(true).map_err(other)?;
+    socket.bind(&local_addr.into()).map_err(other)?;
+    let socket: std::net::UdpSocket = socket.into();
+    let mut endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(other)?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls::client(
         app,
         expected.map(str::to_owned),
@@ -333,6 +452,7 @@ async fn connect_quic(
         writer: Box::new(writer),
         kind: "quic",
         peer_id,
+        link_speed_bps,
         _endpoint: Some(endpoint),
         _connection: Some(connection),
     })
@@ -676,6 +796,7 @@ async fn serve_tcp_session(state: SessionState, stream: TcpStream, remote: Socke
         writer: Box::new(writer),
         peer_id,
         kind: "tcp",
+        link_speed_bps: None,
         _endpoint: None,
         _connection: None,
     };
@@ -717,6 +838,7 @@ async fn serve_quic_session(state: SessionState, incoming: quinn::Incoming, remo
         writer: Box::new(writer),
         peer_id,
         kind: "quic",
+        link_speed_bps: None,
         _endpoint: None,
         _connection: Some(connection),
     };
@@ -815,14 +937,13 @@ async fn session(
                 | Request::Poll { .. }
                 | Request::WatchTask { .. }
                 | Request::Chunk { .. }
-                | Request::VersionedChunk { .. }
                 | Request::ManifestChunk { .. }
+                | Request::FileEnd { .. }
         );
-        // 清单/提交阶段的帧必须留痕：发送端说"已发出"而接收端毫无记录时，
-        // 这是唯一能区分"帧没到"和"处理失败"的证据。
+        // 清单路径帧只在调试级记录，避免大量小文件产生逐条日志写入；提交与摘要帧保留常规日志。
         match &request {
             Request::ManifestChunk { first, entries, .. } => {
-                tracing::info!(
+                tracing::debug!(
                     peer = %channel.peer_id,
                     transport = channel.kind,
                     first,
@@ -985,7 +1106,8 @@ async fn session(
             _ => {}
         }
         let request_label = request_label(&request);
-        let restart_send = matches!(&request, Request::TaskState { status, .. } if status == "resumed")
+        let no_response = matches!(&request, Request::FileEnd { .. });
+        let restart_send = matches!(&request, Request::TaskState { status, .. } if status == "resumed" || status == "accepted")
             || matches!(&request, Request::ResumeTask { .. });
         let request_id = match &request {
             Request::TaskState { id, .. } | Request::ResumeTask { id, .. } => {
@@ -993,28 +1115,12 @@ async fn session(
             }
             _ => None,
         };
-        let (request, file_version) = match request {
-            Request::VersionedChunk {
-                id,
-                index,
-                length,
-                sha256,
-                file_version,
-            } => (
-                Request::Chunk {
-                    id,
-                    index,
-                    length,
-                    sha256,
-                },
-                Some(file_version),
-            ),
-            other => (other, None),
-        };
         let result = match request {
             Request::Chunk {
                 id,
                 index,
+                file,
+                offset,
                 length,
                 sha256,
             } => {
@@ -1022,16 +1128,38 @@ async fn session(
                     return Err(AppError::BadRequest("Chunk is too large".into()));
                 }
                 let mut data = vec![0; length];
-                tokio::time::timeout(protocol::IO_TIMEOUT, channel.reader.read_exact(&mut data))
+                let task_id = crate::transfer::model::incoming_id(&channel.peer_id, &id);
+                let verify_hash = transfers.verify_hash_of(&task_id).unwrap_or(false);
+                let computed_hash = if verify_hash {
+                    let mut hasher = Sha256::new();
+                    {
+                        let mut reader = HashingReader {
+                            inner: &mut *channel.reader,
+                            hasher: &mut hasher,
+                        };
+                        tokio::time::timeout(protocol::IO_TIMEOUT, reader.read_exact(&mut data))
+                            .await
+                            .map_err(|_| other("Chunk read timed out"))??;
+                    }
+                    Some(format!("{:x}", hasher.finalize()))
+                } else {
+                    tokio::time::timeout(
+                        protocol::IO_TIMEOUT,
+                        channel.reader.read_exact(&mut data),
+                    )
                     .await
                     .map_err(|_| other("Chunk read timed out"))??;
+                    None
+                };
                 transfers
                     .receive_chunk(
-                        &crate::transfer::model::incoming_id(&channel.peer_id, &id),
+                        &task_id,
                         index,
+                        file,
+                        offset,
                         data,
                         sha256,
-                        file_version,
+                        computed_hash,
                         channel.kind,
                     )
                     .await
@@ -1067,6 +1195,17 @@ async fn session(
                     .await
             }
         };
+        if no_response {
+            if let Err(error) = result {
+                tracing::warn!(
+                    peer = %channel.peer_id,
+                    transport = channel.kind,
+                    %error,
+                    "File-end notification failed; the final commit will request repair if needed"
+                );
+            }
+            continue;
+        }
         let response = match result {
             Ok(r) => r,
             Err(e) => {
@@ -1111,11 +1250,10 @@ async fn session(
 /// 请求类型简称：用于日志（`Request` 的 Debug 对清单分片会打印上千条条目）。
 fn request_label(request: &Request) -> &'static str {
     match request {
-        Request::PrepareFile { .. } => "PrepareFile",
+        Request::FileEnd { .. } => "FileEnd",
         Request::RecoveryProbe { .. } => "RecoveryProbe",
         Request::RecoveryAck { .. } => "RecoveryAck",
         Request::SourceIssue { .. } => "SourceIssue",
-        Request::ReplaceFile { .. } => "ReplaceFile",
         Request::SkipFile { .. } => "SkipFile",
         Request::Addresses => "Addresses",
         Request::Hello { .. } => "Hello",
@@ -1127,7 +1265,6 @@ fn request_label(request: &Request) -> &'static str {
         Request::Poll { .. } => "Poll",
         Request::WatchTask { .. } => "WatchTask",
         Request::Chunk { .. } => "Chunk",
-        Request::VersionedChunk { .. } => "VersionedChunk",
         Request::Commit { .. } => "Commit",
         Request::Pause { .. } => "Pause",
         Request::Resume { .. } => "Resume",

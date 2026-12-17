@@ -147,6 +147,7 @@
       "unexpectedExit": "The process ended unexpectedly. Waiting to restore the task connection",
       "exitedFromTray": "The user exited from the tray. The task is offline and can be resumed manually",
       "receiverRejected": "The receiver declined the transfer",
+      "peerAccepted": "The receiver accepted the transfer",
       "receiveStarted": "Acceptance confirmed. Receiving started",
       "appExitNotified": "The peer was notified to stop automatic reconnection because the app is exiting",
       "filesCommitted": "All files were saved and committed. Transfer completion was acknowledged",
@@ -187,6 +188,7 @@
       "unknownPeerStatus": "unknown status",
       "untranslated": "This task contains an event that cannot be displayed.",
       "peerStatusValues": {
+        "accepted": "accepted",
         "resumed": "resumed",
         "paused": "paused",
         "finish": "finished receiving",

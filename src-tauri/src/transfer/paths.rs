@@ -1,4 +1,4 @@
-use super::model::{ConflictPolicy, FileEntry, TaskRecord};
+use super::model::{ConflictPolicy, TaskRecord};
 use crate::error::{AppError, AppResult};
 use std::{
     collections::HashMap,
@@ -246,6 +246,33 @@ pub fn plan_targets(
     }
     Ok(result)
 }
+
+/// Plan one top-level receive root as a streaming manifest reveals it.
+/// `used` carries names already allocated to earlier roots in this task.
+pub fn plan_streaming_root(
+    root: &Path,
+    name: &str,
+    directory: bool,
+    policy: &ConflictPolicy,
+    used: &mut std::collections::HashSet<String>,
+) -> AppResult<Option<PathBuf>> {
+    let mut candidate = name.to_string();
+    let mut n = 1;
+    while used.contains(&candidate.to_lowercase())
+        || (matches!(policy, ConflictPolicy::Rename) && root.join(&candidate).exists())
+    {
+        candidate = numbered_name(name, directory, n);
+        n += 1;
+    }
+    used.insert(candidate.to_lowercase());
+    if matches!(policy, ConflictPolicy::Skip) && root.join(&candidate).exists() {
+        return Ok(None);
+    }
+    let target = root.join(candidate);
+    ensure_under(root, &target)?;
+    Ok(Some(target))
+}
+
 pub fn stage(task: &TaskRecord) -> AppResult<PathBuf> {
     let root = PathBuf::from(
         task.destination
@@ -277,34 +304,6 @@ pub fn safe_component(raw: &str) -> String {
             }
         })
         .collect()
-}
-
-/// 缓存名称中的 Node ID 前缀：统一使用带连字符、带校验位的规范 Node ID。
-/// 旧记录（64 位十六进制）无法规整时退化为安全化截断，保证仍可构造路径。
-fn node_prefix(node_id: &str) -> String {
-    if let Some(canonical) = crate::identity::node_identity::normalize_node_id(node_id) {
-        return canonical;
-    }
-    let compact: String = node_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(24)
-        .collect();
-    if compact.is_empty() {
-        "node".into()
-    } else {
-        compact
-    }
-}
-
-/// 拆分文件名与扩展名（不处理多段压缩扩展名：缓存名称只要求稳定与唯一）。
-fn split_extension(name: &str) -> (String, String) {
-    match name.rfind('.') {
-        Some(position) if position > 0 && name.len() - position <= 17 => {
-            (name[..position].to_string(), name[position..].to_string())
-        }
-        _ => (name.to_string(), String::new()),
-    }
 }
 
 /// 清理单个文件名：控制字符、路径分隔符与 Windows 非法字符替换为 `_`，
@@ -344,213 +343,11 @@ pub fn sanitize_file_name(raw: &str) -> String {
     cleaned
 }
 
-/// 单个文件在缓存盘上的名称：`<NodeID>-<文件名>`，同名条目追加稳定序号：
-/// `duplicate` 是同一基名在本任务清单中已分配的条目数（0 表示首个）。
-pub fn cache_name(node_id: &str, display_name: &str, duplicate: usize) -> String {
-    let prefix = node_prefix(node_id);
-    let part = sanitize_file_name(display_name);
-    if duplicate == 0 {
-        return format!("{prefix}-{part}");
+fn split_extension(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(index) if index > 0 && name.len() - index <= 17 => name.split_at(index),
+        _ => (name, ""),
     }
-    let (stem, extension) = split_extension(&part);
-    format!("{prefix}-{stem}-{}{extension}", duplicate + 1)
-}
-
-/// 按清单顺序为条目分配稳定缓存名称。
-///
-/// `seq` 为「基名 → 已分配数量」的计数器，调用方跨页复用，
-/// 因此同一份清单分多页到达时序号依然连续，且重启后可由清单重建。
-pub fn assign_cache_names(
-    entries: &mut [FileEntry],
-    node_id: &str,
-    seq: &mut std::collections::HashMap<String, usize>,
-) {
-    for entry in entries.iter_mut() {
-        if entry.directory {
-            entry.cache_name.clear();
-            continue;
-        }
-        if entry.name.is_empty() {
-            entry.name = display_name(entry);
-        }
-        let key = sanitize_file_name(&entry.name).to_ascii_lowercase();
-        let duplicate = {
-            let counter = seq.entry(key).or_insert(0);
-            let assigned = *counter;
-            *counter += 1;
-            assigned
-        };
-        let top = entry.path.split('/').next().unwrap_or(&entry.name);
-        let expected_prefix = format!("{}-{}--", node_id, sanitize_file_name(top));
-        if !entry.cache_name.starts_with(&expected_prefix) {
-            let top = sanitize_file_name(top);
-            let inner = cache_name(node_id, &entry.name, duplicate);
-            entry.cache_name = format!("{node_id}-{top}--{inner}");
-        }
-    }
-}
-
-/// 任务缓存目录：`<cache_root>/<safe task id>`。
-pub fn cache_task(cache_root: &Path, task: &TaskRecord) -> PathBuf {
-    task.manifest
-        .entries
-        .iter()
-        .find(|entry| !entry.directory && !entry.cache_name.is_empty())
-        .map(|entry| cache_dir_named(cache_root, &task.id, Some(&entry.cache_name)))
-        .unwrap_or_else(|| cache_task_dir(cache_root, &task.id))
-}
-
-pub fn cache_task_dirs(cache_root: &Path, task: &TaskRecord) -> Vec<PathBuf> {
-    let mut dirs = std::collections::BTreeSet::new();
-    for entry in &task.manifest.entries {
-        if entry.directory || entry.cache_name.is_empty() {
-            continue;
-        }
-        dirs.insert(cache_dir_named(
-            cache_root,
-            &task.id,
-            Some(&entry.cache_name),
-        ));
-    }
-    if dirs.is_empty() {
-        dirs.insert(cache_task_dir(cache_root, &task.id));
-    }
-    dirs.into_iter().collect()
-}
-
-/// 只依赖任务 ID 的缓存目录路径（热路径与目录清理使用，不触碰清单）。
-pub fn cache_task_dir(cache_root: &Path, task_id: &str) -> PathBuf {
-    cache_root.join(safe_component(task_id))
-}
-
-/// 由已持久化的清单重建「基名 → 已分配数量」计数器。
-///
-/// 重启后新到达的清单分页要继续分配序号，不能从 0 重来；由于清单本身
-/// 已保存每条的缓存名称，按清单顺序重新计数即可得到与首次分配一致的计数。
-pub fn rebuild_cache_name_seq(entries: &[FileEntry]) -> HashMap<String, usize> {
-    let mut seq = HashMap::new();
-    for entry in entries {
-        if entry.directory || entry.cache_name.is_empty() {
-            continue;
-        }
-        let key = sanitize_file_name(&display_name(entry)).to_ascii_lowercase();
-        *seq.entry(key).or_insert(0) += 1;
-    }
-    seq
-}
-
-/// 条目显示名：优先使用清单中持久化的 `name`，旧清单回退到路径最后一段。
-pub fn display_name(entry: &FileEntry) -> String {
-    if !entry.name.is_empty() {
-        return entry.name.clone();
-    }
-    entry
-        .path
-        .rsplit('/')
-        .next()
-        .unwrap_or(&entry.path)
-        .to_string()
-}
-
-/// 该文件持久化的稳定缓存名称；`None` 表示任务没有可用的缓存映射。
-pub fn cache_name_of(task: &TaskRecord, file: usize) -> Option<&str> {
-    task.manifest
-        .entries
-        .get(file)
-        .map(|entry| entry.cache_name.as_str())
-        .filter(|name| !name.is_empty())
-}
-
-/// 缓存分段文件：`<cache_root>/<task>/<缓存名>.<segment>.seg`。
-/// 分段是为了在 Windows 上能「从头部」回收已转写的数据（Windows 无法截断文件头部）。
-pub fn cache_segment(cache_root: &Path, task: &TaskRecord, file: usize, segment: u64) -> PathBuf {
-    cache_segment_named(
-        cache_root,
-        &task.id,
-        file,
-        cache_name_of(task, file),
-        segment,
-        task.manifest.entries[file].size,
-    )
-}
-
-pub fn cache_file(cache_root: &Path, task: &TaskRecord, file: usize) -> PathBuf {
-    cache_file_named(cache_root, &task.id, file, cache_name_of(task, file))
-}
-
-/// 已解析缓存名称的分段路径（热路径用，避免为每个块克隆清单）。
-pub fn cache_segment_named(
-    cache_root: &Path,
-    task_id: &str,
-    file: usize,
-    cache_name: Option<&str>,
-    segment: u64,
-    size: u64,
-) -> PathBuf {
-    let dir = cache_dir_named(cache_root, task_id, cache_name);
-    if size <= super::relay::SEG_BYTES {
-        return match cache_name {
-            Some(name) => dir.join(format!("{}.seg", cache_file_stem(name))),
-            None => dir.join(format!("{file}.seg")),
-        };
-    }
-    match cache_name {
-        Some(name) => dir.join(format!("{}.{}.seg", cache_file_stem(name), segment)),
-        None => dir.join(format!("{file}.{segment}.seg")),
-    }
-}
-
-/// 已解析缓存名称的组装文件路径（热路径用）。
-pub fn cache_file_named(
-    cache_root: &Path,
-    task_id: &str,
-    file: usize,
-    cache_name: Option<&str>,
-) -> PathBuf {
-    let dir = cache_dir_named(cache_root, task_id, cache_name);
-    match cache_name {
-        Some(name) => dir.join(cache_file_name(name)),
-        None => dir.join(format!("{file}.file")),
-    }
-}
-
-/// 缓存文件的发布日志路径：与缓存文件同名，扩展改为 `.journal`。
-pub fn cache_journal_named(
-    cache_root: &Path,
-    task_id: &str,
-    file: usize,
-    cache_name: Option<&str>,
-) -> PathBuf {
-    let dir = cache_dir_named(cache_root, task_id, cache_name);
-    match cache_name {
-        Some(name) => dir.join(format!("{}.journal", cache_file_name(name))),
-        None => dir.join(format!("{file}.journal")),
-    }
-}
-
-fn cache_dir_named(cache_root: &Path, task_id: &str, cache_name: Option<&str>) -> PathBuf {
-    match cache_name {
-        Some(name) => {
-            let key = name.split_once("--").map(|(dir, _)| dir).unwrap_or(name);
-            cache_root.join(sanitize_file_name(key))
-        }
-        None => cache_root.join(safe_component(task_id)),
-    }
-}
-
-fn cache_file_name(cache_name: &str) -> String {
-    if let Some((_, inner)) = cache_name.split_once("--") {
-        return cache_file_name(inner);
-    }
-    cache_name
-        .splitn(6, '-')
-        .nth(5)
-        .map(str::to_string)
-        .unwrap_or_else(|| cache_name.to_string())
-}
-
-fn cache_file_stem(cache_name: &str) -> String {
-    cache_file_name(cache_name)
 }
 
 /// 两个路径是否位于同一卷（同卷说明缓存与目标共用一块盘，中转只会加倍 I/O，
@@ -617,149 +414,6 @@ fn numbered_name(name: &str, directory: bool, number: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::numbered_name;
-
-    const NODE: &str = "7K3M-9Q2V-XB5N-4T8H-R6";
-
-    #[test]
-    fn cache_names_use_node_prefix_and_stable_duplicates() {
-        assert_eq!(
-            super::cache_name(NODE, "photo.jpg", 0),
-            "7K3M-9Q2V-XB5N-4T8H-R6-photo.jpg"
-        );
-        assert_eq!(
-            super::cache_name(NODE, "photo.jpg", 1),
-            "7K3M-9Q2V-XB5N-4T8H-R6-photo-2.jpg"
-        );
-        assert_eq!(
-            super::cache_name(NODE, "CON.txt", 0),
-            "7K3M-9Q2V-XB5N-4T8H-R6-_CON.txt"
-        );
-        assert_eq!(
-            super::cache_name(NODE, "bad:name?.txt", 0),
-            "7K3M-9Q2V-XB5N-4T8H-R6-bad_name_.txt"
-        );
-        assert_eq!(
-            super::cache_name(NODE, "质检工具V2.3.BatchFilter(1).zip", 0),
-            "7K3M-9Q2V-XB5N-4T8H-R6-质检工具V2.3.BatchFilter(1).zip"
-        );
-    }
-
-    #[test]
-    fn cache_directories_preserve_valid_unicode_and_punctuation() {
-        use std::path::Path;
-
-        let name = super::cache_name(NODE, "质检工具V2.3.BatchFilter(1).zip", 0);
-        let segment =
-            super::cache_segment_named(Path::new("D:/cache"), "task", 0, Some(&name), 0, 1024);
-
-        assert_eq!(
-            segment.parent().unwrap().file_name().unwrap(),
-            "7K3M-9Q2V-XB5N-4T8H-R6-质检工具V2.3.BatchFilter(1).zip"
-        );
-        assert_eq!(
-            segment.file_name().unwrap(),
-            "质检工具V2.3.BatchFilter(1).zip.seg"
-        );
-    }
-
-    #[test]
-    fn duplicate_numbers_continue_from_the_persisted_manifest() {
-        use crate::transfer::model::FileEntry;
-        let mut entries = vec![
-            FileEntry {
-                path: "a/photo.jpg".into(),
-                ..Default::default()
-            },
-            FileEntry {
-                path: "b/photo.jpg".into(),
-                ..Default::default()
-            },
-        ];
-        let mut seq = std::collections::HashMap::new();
-        super::assign_cache_names(&mut entries, NODE, &mut seq);
-        assert_eq!(
-            entries[0].cache_name,
-            "7K3M-9Q2V-XB5N-4T8H-R6-a--7K3M-9Q2V-XB5N-4T8H-R6-photo.jpg"
-        );
-        assert_eq!(
-            entries[1].cache_name,
-            "7K3M-9Q2V-XB5N-4T8H-R6-b--7K3M-9Q2V-XB5N-4T8H-R6-photo-2.jpg"
-        );
-        // 后续清单分页按已持久化清单重建序号，从 3 继续而非从 0 重来。
-        let mut page = vec![FileEntry {
-            path: "c/photo.jpg".into(),
-            ..Default::default()
-        }];
-        let mut seq = super::rebuild_cache_name_seq(&entries);
-        super::assign_cache_names(&mut page, NODE, &mut seq);
-        assert_eq!(
-            page[0].cache_name,
-            "7K3M-9Q2V-XB5N-4T8H-R6-c--7K3M-9Q2V-XB5N-4T8H-R6-photo-3.jpg"
-        );
-    }
-
-    #[test]
-    fn files_under_one_top_level_folder_share_cache_directory() {
-        use crate::transfer::model::FileEntry;
-        use std::path::Path;
-        let mut entries = vec![
-            FileEntry {
-                path: "CentOS-Stream-10/a.iso".into(),
-                name: "a.iso".into(),
-                ..Default::default()
-            },
-            FileEntry {
-                path: "CentOS-Stream-10/CHECKSUM".into(),
-                name: "CHECKSUM".into(),
-                ..Default::default()
-            },
-            FileEntry {
-                path: "other/b.iso".into(),
-                name: "b.iso".into(),
-                ..Default::default()
-            },
-        ];
-        super::assign_cache_names(&mut entries, NODE, &mut std::collections::HashMap::new());
-        let root = Path::new("D:/cache");
-        let first = super::cache_segment_named(
-            root,
-            "task",
-            0,
-            Some(&entries[0].cache_name),
-            0,
-            8 * 1024 * 1024,
-        );
-        let second =
-            super::cache_segment_named(root, "task", 1, Some(&entries[1].cache_name), 0, 4096);
-        let third =
-            super::cache_segment_named(root, "task", 2, Some(&entries[2].cache_name), 0, 4096);
-        assert_eq!(first.parent(), second.parent());
-        assert_ne!(first.parent(), third.parent());
-        assert_eq!(first.file_name().unwrap(), "a.iso.0.seg");
-        assert_eq!(second.file_name().unwrap(), "CHECKSUM.seg");
-        let boundary = super::cache_segment_named(
-            root,
-            "task",
-            0,
-            Some(&entries[0].cache_name),
-            0,
-            super::super::relay::SEG_BYTES,
-        );
-        assert_eq!(boundary.file_name().unwrap(), "a.iso.seg");
-        let next = super::cache_segment_named(
-            root,
-            "task",
-            0,
-            Some(&entries[0].cache_name),
-            1,
-            super::super::relay::SEG_BYTES + 1,
-        );
-        assert_eq!(next.file_name().unwrap(), "a.iso.1.seg");
-        assert_eq!(
-            first.parent().unwrap().file_name().unwrap(),
-            "7K3M-9Q2V-XB5N-4T8H-R6-CentOS-Stream-10"
-        );
-    }
 
     #[test]
     fn rename_preserves_file_extension_and_directory_names() {

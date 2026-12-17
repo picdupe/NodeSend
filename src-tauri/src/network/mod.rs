@@ -1,5 +1,6 @@
 pub mod browser;
 pub mod discovery;
+pub(crate) mod link_speed;
 pub mod peers;
 pub mod protocol;
 pub(crate) mod state;
@@ -213,16 +214,11 @@ impl NetworkManager {
         Ok(manager)
     }
     pub fn status(&self) -> NetworkStatus {
-        let mut discovery = self
+        let discovery = self
             .discovery
             .as_ref()
             .map(|d| crate::locks::lock(&d.status).clone())
             .unwrap_or_default();
-        if let Some(warning) = crate::transfer::relay::installation_warning() {
-            if !discovery.warnings.contains(&warning) {
-                discovery.warnings.push(warning);
-            }
-        }
         NetworkStatus {
             node_id: self.app.identity.node_id.clone(),
             display_name: transport::display_name(&self.app),
@@ -452,11 +448,13 @@ impl NetworkManager {
     ) -> AppResult<String> {
         let mut peer = self.peers.get(&peer_id)?;
         if let Some(address) = preferred_address.as_deref() {
-            peer.endpoints.sort_by_key(|endpoint| {
-                !(endpoint.address == address
-                    || address.starts_with(&format!("{}:", endpoint.address))
-                    || address.starts_with(&format!("[{}]", endpoint.address)))
-            });
+            peer.endpoints
+                .retain(|endpoint| peers::endpoint_matches_address(endpoint, address));
+            if peer.endpoints.is_empty() {
+                return Err(AppError::NotFound(format!(
+                    "Requested peer address is no longer available: {address}"
+                )));
+            }
         }
         let public_endpoint = peer.endpoints.iter().find(|ep| {
             ep.socket(false)
@@ -589,7 +587,7 @@ impl NetworkManager {
         if task.direction == "receive" {
             self.spawn_state_sync(
                 id,
-                if accepted { "resumed" } else { "rejected" }.into(),
+                if accepted { "accepted" } else { "rejected" }.into(),
                 task.state_revision,
             );
         }

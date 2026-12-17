@@ -4,9 +4,9 @@
 //! - 仓储函数（list/get/create/update/delete）操作 SQLite shares 表；
 //! - 共享的是"虚拟根"，对外只暴露共享名称与虚拟相对路径，不暴露绝对路径；
 //! - 父子目录可同时共享、watcher 增量索引等能力为后续迭代（见 §11、§50）。
+mod ftp_fs;
 pub mod repository;
 pub mod servers;
-mod ftp_fs;
 mod webdav_fs;
 
 use serde::{Deserialize, Serialize};

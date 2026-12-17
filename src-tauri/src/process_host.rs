@@ -580,9 +580,6 @@ pub fn run_service() -> i32 {
                 continue;
             }
             backend.network.notify_live_tasks_offline().await;
-            if let Err(error) = backend.network.transfers.drain_completed_cache().await {
-                tracing::error!(%error,"Failed to drain completed transfer cache files");
-            }
             let empty = {
                 let mut entries = registry();
                 entries.reap();
@@ -607,10 +604,10 @@ pub fn run_service() -> i32 {
 }
 
 fn init_service_log() {
-    let Some(data) = dirs::data_dir() else {
+    let Some(data) = process_data_dir() else {
         return;
     };
-    let logs = data.join("NodeSend").join("logs");
+    let logs = data.join("logs");
     if std::fs::create_dir_all(&logs).is_err() {
         return;
     }
@@ -630,10 +627,10 @@ fn init_service_log() {
 }
 
 fn init_process_log(file_name: &str) {
-    let Some(data) = dirs::data_dir() else {
+    let Some(data) = process_data_dir() else {
         return;
     };
-    let logs = data.join("NodeSend").join("logs");
+    let logs = data.join("logs");
     if std::fs::create_dir_all(&logs).is_err() {
         return;
     }
@@ -649,6 +646,18 @@ fn init_process_log(file_name: &str) {
             ))
             .with_writer(Mutex::new(file))
             .try_init();
+    }
+}
+
+fn process_data_dir() -> Option<std::path::PathBuf> {
+    let root = dirs::data_dir()?;
+    #[cfg(windows)]
+    {
+        crate::config::app_data_dir(root).ok()
+    }
+    #[cfg(not(windows))]
+    {
+        Some(root.join("NodeSend"))
     }
 }
 

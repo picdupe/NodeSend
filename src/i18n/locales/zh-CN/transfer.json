@@ -147,6 +147,7 @@
       "unexpectedExit": "检测到进程意外结束，等待恢复任务连接",
       "exitedFromTray": "用户通过托盘退出，任务已离线；可手动恢复",
       "receiverRejected": "接收方拒绝",
+      "peerAccepted": "接收方已接受传输",
       "receiveStarted": "接收已确认，开始接收",
       "appExitNotified": "应用退出，已通知对端停止自动重连",
       "filesCommitted": "所有文件已持久化并提交，发送完成回执",
@@ -187,6 +188,7 @@
       "unknownPeerStatus": "未知状态",
       "untranslated": "此任务包含暂不支持显示的事件。",
       "peerStatusValues": {
+        "accepted": "已接受",
         "resumed": "已恢复",
         "paused": "已暂停",
         "finish": "已完成接收",

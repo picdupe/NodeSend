@@ -85,3 +85,6 @@ playwright.config.ts
 
 # 脚本误产生的目录（npm 变量未展开的产物）
 ${APPDATA}/
+
+# Local build tooling
+/scripts/

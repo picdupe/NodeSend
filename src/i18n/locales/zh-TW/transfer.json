@@ -147,6 +147,7 @@
       "unexpectedExit": "偵測到程序意外結束，正在等待恢復工作連線",
       "exitedFromTray": "使用者已從系統匣退出，工作已離線；可手動恢復",
       "receiverRejected": "接收方已拒絕",
+      "peerAccepted": "接收方已接受傳輸",
       "receiveStarted": "已確認接收，開始接收",
       "appExitNotified": "應用程式退出，已通知對方停止自動重新連線",
       "filesCommitted": "所有檔案均已儲存並提交，已傳送完成回執",
@@ -185,6 +186,7 @@
       "sourceUnavailable": "來源檔案暫時無法存取，可恢復並重試",
       "peerStatus": "已同步對方工作狀態：{{status}}",
       "peerStatusValues": {
+        "accepted": "已接受",
         "resumed": "已恢復",
         "paused": "已暫停",
         "finish": "已完成接收",

@@ -58,6 +58,7 @@ impl WebDownloadTask {
             status: self.status.clone(),
             scan_complete: true,
             top_level_count: 1,
+            manifest_received_count: self.file_count.max(usize::from(!self.directory)),
             file_count: self.file_count.max(usize::from(!self.directory)),
             directory_count: self.directory_count,
             total_bytes: self.expected_size.unwrap_or(self.total_bytes),

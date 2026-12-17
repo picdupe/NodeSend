@@ -1,5 +1,5 @@
 use crate::error::{AppError, AppResult};
-use crate::transfer::model::{FileEntry, OfferSummary};
+use crate::transfer::model::OfferSummary;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const VERSION: u16 = crate::tuning::PROTOCOL_VERSION;
@@ -12,8 +12,8 @@ pub const MANIFEST_TIMEOUT: std::time::Duration = crate::tuning::MANIFEST_ACK_TI
 
 /// 已完成块集合的紧凑编码：按升序、互不重叠的闭区间 `[start, end]`。
 ///
-/// 原先是 `Vec<usize>`，每次 `Poll` 都要回传整份块号列表：1 TB / 4 MiB 分块
-/// 等于 26 万个块，JSON 约 2 MB，且每 750ms 一次。顺序传输下块号是连续的，
+/// 原先是 `Vec<usize>`，每次 `Poll` 都要回传整份块号列表：1 TB / 8 MiB 分块
+/// 仍有约 13 万个块。顺序传输下块号是连续的，
 /// 用区间表示通常只剩几个元素；缺口多时最坏退化为"每块一个区间"，
 /// 也比逐个数字小得多（每个区间 2 个 32 位整数）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -56,6 +56,31 @@ impl CompletedRanges {
             }
         }
         Self { ranges }
+    }
+
+    /// 合并升序或乱序的闭区间，避免为了合并连续进度而展开成逐块集合。
+    pub fn from_ranges(iter: impl IntoIterator<Item = [usize; 2]>) -> Self {
+        let mut ranges = iter
+            .into_iter()
+            .filter_map(|[start, end]| {
+                (start <= end).then_some([
+                    start.min(u32::MAX as usize) as u32,
+                    end.min(u32::MAX as usize) as u32,
+                ])
+            })
+            .collect::<Vec<_>>();
+        ranges.sort_unstable_by_key(|range| range[0]);
+
+        let mut merged: Vec<[u32; 2]> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            match merged.last_mut() {
+                Some(last) if range[0] <= last[1].saturating_add(1) => {
+                    last[1] = last[1].max(range[1]);
+                }
+                _ => merged.push(range),
+            }
+        }
+        Self { ranges: merged }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -101,7 +126,8 @@ impl CompletedRanges {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
-    PrepareFile {
+    /// 当前文件的数据已全部发送。接收端以实际收到的字节数确定文件长度。
+    FileEnd {
         id: String,
         file: usize,
     },
@@ -119,11 +145,6 @@ pub enum Request {
         id: String,
         file: usize,
         kind: String,
-    },
-    ReplaceFile {
-        id: String,
-        file: usize,
-        entry: FileEntry,
     },
     SkipFile {
         id: String,
@@ -153,7 +174,8 @@ pub enum Request {
     ManifestChunk {
         id: String,
         first: usize,
-        entries: Vec<FileEntry>,
+        /// 相对路径；目录以 `/` 结尾。清单不传文件元数据。
+        entries: Vec<String>,
     },
     /// 清单发送完毕：最终计数和摘要只在扫描结束后确定，接收端据此校验清单。
     ManifestDone {
@@ -169,16 +191,11 @@ pub enum Request {
         id: String,
         revision: u64,
     },
-    VersionedChunk {
-        id: String,
-        index: usize,
-        length: usize,
-        sha256: Option<String>,
-        file_version: String,
-    },
     Chunk {
         id: String,
         index: usize,
+        file: usize,
+        offset: u64,
         length: usize,
         sha256: Option<String>,
     },
@@ -291,6 +308,30 @@ pub async fn write_frame<W: AsyncWrite + Unpin + ?Sized, T: Serialize>(
     .map_err(|_| AppError::Other("Network write timed out".into()))??;
     Ok(())
 }
+
+/// Write a framed request followed by its raw payload with a single flush.
+/// Used by chunk transfer to avoid committing the small request header before
+/// the payload is available on the same ordered stream.
+pub async fn write_frame_with_payload<W: AsyncWrite + Unpin + ?Sized, T: Serialize>(
+    w: &mut W,
+    value: &T,
+    payload: &[u8],
+) -> AppResult<()> {
+    let body = serde_json::to_vec(value)?;
+    if body.len() > MAX_FRAME {
+        return Err(AppError::BadRequest("Protocol message is too large".into()));
+    }
+    tokio::time::timeout(IO_TIMEOUT, async {
+        w.write_u32(body.len() as u32).await?;
+        w.write_all(&body).await?;
+        w.write_all(payload).await?;
+        w.flush().await
+    })
+    .await
+    .map_err(|_| AppError::Other("Chunk write timed out".into()))??;
+    Ok(())
+}
+
 pub async fn read_frame<R: AsyncRead + Unpin + ?Sized, T: DeserializeOwned>(
     r: &mut R,
 ) -> AppResult<T> {

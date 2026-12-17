@@ -36,9 +36,9 @@ function RequestCard({ task, directory, decideReceive, busy, decisionError }: { 
   }
   async function decide(accepted: boolean) { try { await decideReceive(task.id, accepted, destination, policy, all ? null : selected, accepted && trustDevice); } catch (e) { setError(errorText(e)); } }
   const files = Math.max(0, task.file_count - task.directory_count);
-  const rootsReady = task.top_level_count === 0 || task.file_count >= task.top_level_count;
+  const rootsReady = task.top_level_count === 0 || task.manifest_received_count >= task.top_level_count;
   return <article className="surface request-card">
-    <div className="request-heading"><span className="device-icon"><Icon name="receive" /></span><div><h3>{t('receive.requestTitle', { name: task.peer_name })}</h3><p>{t('send.fileCount', { count: files })}{task.directory_count > 0 ? ' · ' + t('send.directoryCount', { count: task.directory_count }) : ''} · {task.scan_complete ? formatBytes(task.total_bytes) : '-- · ' + t('receive.scanning')} · {t('receive.identityVerified')}</p></div></div>
+    <div className="request-heading"><span className="device-icon"><Icon name="receive" /></span><div><h3>{t('receive.requestTitle', { name: task.peer_name })}</h3><p>{t('send.fileCount', { count: files })}{task.directory_count > 0 ? ' · ' + t('send.directoryCount', { count: task.directory_count }) : ''} · {formatBytes(task.total_bytes)} · {t('receive.identityVerified')}</p></div></div>
     <p className="caption mono">{t('send.nodeId')}：{task.peer_id}</p>
     <details onToggle={event => { if ((event.target as HTMLDetailsElement).open && !all && !entries.length && !loading) void loadMore(0); }}>
       <summary>{t('receive.chooseContents')}</summary>

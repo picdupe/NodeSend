@@ -6,20 +6,28 @@ export function useNetwork() {
   const [error, setError] = useState('');
   const mounted = useRef(true);
   const fetching = useRef(false);
-  const samples = useRef(new Map<string, { bytes: number; time: number; active: boolean }>());
+  const samples = useRef(new Map<string, Array<{ bytes: number; time: number; active: boolean }>>());
   const refresh = useCallback(async () => {
     if (fetching.current) return;
     fetching.current = true;
     try {
       const data = await getNetworkStatus();
       const now = performance.now();
-      const next = new Map<string, { bytes: number; time: number; active: boolean }>();
+      const next = new Map<string, Array<{ bytes: number; time: number; active: boolean }>>();
       for (const task of data.tasks) {
-        const previous = samples.current.get(task.id);
         const active = task.status === 'transferring';
-        task.bytes_per_second = active && previous?.active && now > previous.time
-          ? Math.max(0, task.completed_bytes - previous.bytes) * 1000 / (now - previous.time) : 0;
-        next.set(task.id, { bytes: task.completed_bytes, time: now, active });
+        const previous = samples.current.get(task.id) ?? [];
+        const last = previous[previous.length - 1];
+        const history = active && last?.active && task.completed_bytes >= last.bytes
+          ? previous.filter(sample => now - sample.time <= 4000)
+          : [];
+        const current = { bytes: task.completed_bytes, time: now, active };
+        if (active) history.push(current);
+        const base = history.find(sample => now - sample.time >= 2500)
+          ?? history.find(sample => now - sample.time >= 1000);
+        task.bytes_per_second = active && base && now > base.time
+          ? Math.max(0, task.completed_bytes - base.bytes) * 1000 / (now - base.time) : 0;
+        next.set(task.id, active ? history : [current]);
       }
       samples.current = next;
       if (mounted.current) { setStatus(data); setError(''); }

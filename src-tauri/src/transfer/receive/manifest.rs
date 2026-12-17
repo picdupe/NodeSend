@@ -22,9 +22,8 @@ impl TransferService {
             return Err(AppError::BadRequest("Invalid task ID".into()));
         }
         let id = incoming_id(peer, wire);
-        if let Some(runtime) = self.runtime_if_exists(&id) {
-            crate::locks::lock(&runtime.cache_fallback_pending).clear();
-        }
+        let gate = self.gate(&id);
+        let _guard = gate.lock().await;
         if self.status_of(&id).is_ok() {
             let mut existing_status = self.status_of(&id)?;
             let (digest, received) = self.manifest_received(&id)?;
@@ -116,27 +115,21 @@ impl TransferService {
             updated_at: now.clone(),
             created_at: now,
             allow_public: false,
-            use_cache: false,
             chunk_size: summary.chunk_size,
             verify_hash: summary.verify_hash,
             android_media_library: false,
             receive_directories: BTreeSet::new(),
-            // 清单分片到达前这四个字段是「已收到条目」的游标，必须从 0 开始：
-            // 用摘要里的总量做初值会让第一页被误判为「已收到过」而整份清单丢失。
-            // 接收对话框里的总量随清单分页到达而增长（`top_level_count` 仍是摘要值）。
+            // `file_count` 保持为已收到路径的游标；预扫描汇总单独放在
+            // `scan_progress_*` 和 `total_size`，用于扫描过程中展示完整数量与总量。
             file_count: 0,
             directory_count: 0,
-            total_size: 0,
+            total_size: summary.total_size,
             chunk_count: 0,
             top_level_count: summary.top_level_count,
             completed_count: 0,
             completed_bytes: 0,
-            relayed_total: 0,
-            relay_target_bytes: 0,
             skipped_bytes: 0,
             skipped_paths: vec![],
-            cache_files: std::collections::BTreeSet::new(),
-            cache_plan_revision: 0,
             resume_requested: false,
             source_issue: None,
             recovery_epoch: 0,
@@ -151,13 +144,11 @@ impl TransferService {
             scan_last_seq: 0,
             scan_last_path: String::new(),
             scan_complete: false,
-            scan_progress_count: 0,
-            scan_progress_directories: 0,
+            scan_progress_count: summary.file_count,
+            scan_progress_directories: summary.directory_count,
             manifest: Manifest::default(),
-            cache_name_seq: std::collections::HashMap::new(),
             completed: BTreeSet::new(),
             targets: vec![],
-            relayed: vec![],
             skipped_files: BTreeSet::new(),
         };
         self.insert(task)?;
@@ -223,6 +214,8 @@ impl TransferService {
         digest: String,
     ) -> AppResult<Response> {
         let id = incoming_id(peer, wire);
+        let gate = self.gate(&id);
+        let guard = gate.lock().await;
         let initial_status = self.status_of(&id)?;
         if ![
             "waiting",
@@ -237,16 +230,13 @@ impl TransferService {
         }
         let task = self.record(&id)?;
         let actual_file_count = task.manifest.entries.len();
-        let actual_total_size = task.manifest.total();
         let actual_digest = task.manifest.digest();
-        if file_count != actual_file_count || total_size != actual_total_size {
+        if file_count != actual_file_count {
             tracing::warn!(
                 task = %id,
                 announced_files = file_count,
                 actual_files = actual_file_count,
-                announced_bytes = total_size,
-                actual_bytes = actual_total_size,
-                "Manifest end-frame summary lags behind the received manifest; using the receiver's actual values"
+                "Manifest end-frame count differs from the received path list"
             );
         }
         if digest != actual_digest || (!task.digest.is_empty() && task.digest != digest) {
@@ -255,7 +245,6 @@ impl TransferService {
             ));
         }
         task.manifest.validate()?;
-        self.refresh_cache_plan(&id).await?;
         self.edit(&id, |record| {
             record.file_count = actual_file_count;
             record.refresh_file_name();
@@ -265,21 +254,13 @@ impl TransferService {
                 .iter()
                 .filter(|entry| entry.directory)
                 .count();
-            record.total_size = actual_total_size;
+            // 汇总总量来自发送端初次扫描；路径清单本身不携带文件大小。
+            record.total_size = total_size;
             record.chunk_count = record.manifest.chunk_count();
             record.digest = digest.clone();
-            // 清单校验完成是与接收决策无关的事实，必须无条件记录一次：
-            // 手动确认时决定发生在清单结束之后，use_cache 此刻尚未确定，
-            // 若按 use_cache 判断会永久漏掉这条里程碑，导致同一份文件在
-            // 自动接收与手动接收下日志不一致。
-            if !record.scan_complete {
-                record.event(format!(
-                    "Manifest scan complete: {} files · {} folders",
-                    actual_file_count, record.directory_count
-                ));
-            }
             record.scan_complete = true;
         })?;
+        drop(guard);
         if initial_status == "waiting" {
             let policy = self
                 .app

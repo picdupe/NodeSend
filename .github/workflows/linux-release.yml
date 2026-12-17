@@ -1,0 +1,165 @@
+name: Publish Linux release assets
+
+on:
+  workflow_run:
+    workflows:
+      - Release NodeSend
+    types:
+      - completed
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nodesend-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            build-essential \
+            curl \
+            file \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            patchelf \
+            pkg-config
+
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Configure signing and repository credentials
+        shell: bash
+        env:
+          UPDATER_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
+        run: |
+          test -n "$UPDATER_PRIVATE_KEY" || { echo 'Configure TAURI_SIGNING_PRIVATE_KEY.' >&2; exit 1; }
+          test -n "$GITHUB_RELEASE_TOKEN" || { echo 'Configure GITHUB_RELEASE_TOKEN.' >&2; exit 1; }
+          test -n "$GITCODE_TOKEN" || { echo 'Configure GITCODE_TOKEN.' >&2; exit 1; }
+          key_file="$RUNNER_TEMP/nodesend-updater.key"
+          printf '%s' "$UPDATER_PRIVATE_KEY" > "$key_file"
+          echo "TAURI_SIGNING_PRIVATE_KEY=$key_file" >> "$GITHUB_ENV"
+          git config --local --unset-all http.https://github.com/.extraheader || true
+          git config --global credential.helper store
+          printf 'protocol=https\nhost=github.com\nusername=x-access-token\npassword=%s\n\n' "$GITHUB_RELEASE_TOKEN" | git credential approve
+          printf 'protocol=https\nhost=gitcode.com\nusername=nodesend-ci\npassword=%s\n\n' "$GITCODE_TOKEN" | git credential approve
+          git remote add gitcode https://gitcode.com/picdupe/NodeSend.git
+
+      - name: Build the signed Linux release
+        env:
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: bash ci/linux.sh stable
+
+      - name: Push the Linux updater manifest
+        id: metadata
+        shell: bash
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["version"])')
+          build=$(python3 -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["build"])')
+          tag="v$version"
+          archive="src-tauri/target/release/bundle/appimage/NodeSend_v${version}.${build}_x86_64.AppImage.tar.gz"
+          test -s "$archive"
+          test -s "$archive.sig"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add updates/stable/latest.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): add Linux updater metadata [skip ci]"
+          fi
+          git push origin HEAD:main
+          git push gitcode HEAD:main
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Linux updater assets to GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
+        run: gh release upload "${{ steps.metadata.outputs.tag }}" "${{ steps.metadata.outputs.archive }}" "${{ steps.metadata.outputs.archive }}.sig" --clobber
+
+      - name: Upload Linux updater assets to GitCode
+        shell: bash
+        env:
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+          RELEASE_TAG: ${{ steps.metadata.outputs.tag }}
+          ARCHIVE_PATH: ${{ steps.metadata.outputs.archive }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+
+          base = "https://api.gitcode.com/api/v5/repos/picdupe/NodeSend"
+          token = os.environ["GITCODE_TOKEN"]
+          tag = os.environ["RELEASE_TAG"]
+
+          def request_json(url, method="GET", data=None, headers=None):
+              request = Request(url, data=data, method=method, headers=headers or {})
+              with urlopen(request, timeout=120) as response:
+                  payload = response.read()
+              if not payload:
+                  return None
+              try:
+                  return json.loads(payload)
+              except json.JSONDecodeError:
+                  return payload
+
+          uploaded = []
+          for raw_path in (os.environ["ARCHIVE_PATH"], os.environ["ARCHIVE_PATH"] + ".sig"):
+              path = Path(raw_path)
+              release = request_json(f"{base}/releases/{tag}?{urlencode({'access_token': token})}")
+              for asset in release.get("assets", []):
+                  if asset.get("name") == path.name:
+                      request_json(
+                          f"{base}/releases/{tag}/attach_files/{asset['id']}?{urlencode({'access_token': token})}",
+                          method="DELETE",
+                      )
+              query = urlencode({"access_token": token, "file_name": path.name})
+              info = request_json(f"{base}/releases/{tag}/upload_url?{query}")
+              headers = dict(info.get("headers") or {})
+              headers.setdefault("Content-Type", "application/octet-stream")
+              request_json(info["url"], method="PUT", data=path.read_bytes(), headers=headers)
+              uploaded.append((path.name, path.stat().st_size))
+
+          release = request_json(f"{base}/releases/{tag}?{urlencode({'access_token': token})}")
+          for name, size in uploaded:
+              matches = [asset for asset in release.get("assets", []) if asset.get("name") == name]
+              if len(matches) != 1 or int(matches[0].get("size", -1)) != size:
+                  raise SystemExit(f"GitCode upload verification failed for {name}")
+          PY

@@ -6,6 +6,13 @@
 use std::path::PathBuf;
 
 pub fn app_data_dir(_tauri_dir: PathBuf) -> std::io::Result<PathBuf> {
+    // An isolated data directory is useful for end-to-end tests. Normal runs use
+    // the per-user application data directory when this variable is not set.
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("NODESEND_DEV_DATA_DIR") {
+        return Ok(PathBuf::from(path));
+    }
+
     #[cfg(target_os = "windows")]
     {
         dirs::data_dir()

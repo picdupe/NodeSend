@@ -63,11 +63,11 @@
           "English"
         ],
         "customLanguageFiles": {
-          "SimpChinese": "../scripts/nsis/SimpChinese.nsh",
-          "English": "../scripts/nsis/English.nsh"
+          "SimpChinese": "installer/nsis/SimpChinese.nsh",
+          "English": "installer/nsis/English.nsh"
         },
         "displayLanguageSelector": false,
-        "installerHooks": "../scripts/nsis-hooks.nsh"
+        "installerHooks": "installer/nsis-hooks.nsh"
       }
     }
   },

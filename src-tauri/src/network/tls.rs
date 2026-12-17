@@ -60,7 +60,9 @@ impl NodeVerifier {
             .as_ref()
             .is_some_and(|expected| expected != &id)
         {
-            return Err(rustls::Error::General("Node ID does not match the target certificate".into()));
+            return Err(rustls::Error::General(
+                "Node ID does not match the target certificate".into(),
+            ));
         }
         Ok(())
     }

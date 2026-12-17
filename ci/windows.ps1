@@ -45,6 +45,12 @@ if (-not $rc) {
     $rcCommand = Get-Command rc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($rcCommand -and (Test-Path -LiteralPath $rcCommand.Source -PathType Leaf)) { $rc = $rcCommand.Source }
 }
+if (-not $rc) {
+    $sdkBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
+    $rc = Get-ChildItem -LiteralPath $sdkBin -Directory | Sort-Object Name -Descending |
+        ForEach-Object { Join-Path $_.FullName 'x64/rc.exe' } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+}
 $missing = @()
 if (-not (Test-Path -LiteralPath $rc)) { $missing += "Windows SDK rc.exe ($WindowsSdk)" }
 if (-not (Test-Path -LiteralPath $msvcScript)) { $missing += "MSVC wrapper: $msvcScript" }
@@ -81,12 +87,12 @@ if (-not $Dev) {
     }
     $privateKeyPath = [string]$signingSettings.TAURI_SIGNING_PRIVATE_KEY
     if (-not [IO.Path]::IsPathRooted($privateKeyPath)) { $privateKeyPath = Join-Path $projectRoot $privateKeyPath }
-    if (-not (Test-Path -LiteralPath $privateKeyPath -PathType Leaf)) { throw "Updater signing key not found: $privateKeyPath. Run scripts/signing.ps1 first." }
+    if (-not (Test-Path -LiteralPath $privateKeyPath -PathType Leaf)) { throw "Updater signing key not found: $privateKeyPath. Configure the release signing secrets." }
     $env:TAURI_SIGNING_PRIVATE_KEY = $privateKeyPath
     $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = [string]$signingSettings.TAURI_SIGNING_PRIVATE_KEY_PASSWORD
     $tauriConfig = Get-Content -LiteralPath (Join-Path $projectRoot 'src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json
     $env:NODESEND_UPDATER_PUBLIC_KEY = [string]$tauriConfig.plugins.updater.pubkey
-    if (-not $env:NODESEND_UPDATER_PUBLIC_KEY.Trim()) { throw 'The updater public key is missing from src-tauri/tauri.conf.json. Run scripts/signing.ps1 first.' }
+    if (-not $env:NODESEND_UPDATER_PUBLIC_KEY.Trim()) { throw 'The updater public key is missing from src-tauri/tauri.conf.json. Configure the release signing secrets.' }
 }
 
 # tauri-winres. Run the complete build in that same cmd.exe environment.

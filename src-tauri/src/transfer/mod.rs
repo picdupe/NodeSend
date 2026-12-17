@@ -1,8 +1,8 @@
 pub mod model;
 pub mod paths;
 mod receive;
+mod receive_state;
 pub(crate) mod recovery;
-pub(crate) mod relay;
 mod send;
 pub mod source;
 mod write_queue;
@@ -12,7 +12,7 @@ use crate::{
     locks,
     service::AppService,
 };
-use model::{random_id, Chunk, ConflictPolicy, FileEntry, Manifest, TaskRecord, TaskSnapshot};
+use model::{random_id, ConflictPolicy, FileEntry, Manifest, TaskRecord, TaskSnapshot};
 #[cfg(target_os = "android")]
 use std::path::Path;
 use std::{
@@ -20,13 +20,10 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
 };
-use tokio::sync::{mpsc, Mutex as AsyncMutex, Semaphore};
-
-/// 单帧清单条数（发送起点）。见 [`crate::tuning::MANIFEST_BATCH`]。
-pub(crate) const MANIFEST_BATCH: usize = crate::tuning::MANIFEST_BATCH;
+use tokio::sync::{mpsc, Mutex as AsyncMutex, RwLock as AsyncRwLock, Semaphore};
 
 /// 清单落库批次（累计多少条写一次数据库）。见 [`crate::tuning::MANIFEST_PAGE`]。
 pub(crate) const MANIFEST_PAGE: usize = crate::tuning::MANIFEST_PAGE;
@@ -34,89 +31,13 @@ pub(crate) const MANIFEST_PAGE: usize = crate::tuning::MANIFEST_PAGE;
 /// 传输分块大小。见 [`crate::tuning::CHUNK_SIZE`]。
 pub(crate) const CHUNK_SIZE: u64 = crate::tuning::CHUNK_SIZE;
 
-/// 缓存预算按当前磁盘可用空间动态计算，同时受总上限约束。
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct CacheBudget {
-    pub total: u64,
-    pub receive: u64,
-    pub assemble: u64,
-    pub free: u64,
-    pub min_free: u64,
-}
-
-impl CacheBudget {
-    pub(crate) fn max_file_size(self) -> u64 {
-        let reservation_limit = self.receive.min(self.assemble).min(self.total / 2);
-        reservation_limit
-            .saturating_sub(8192)
-            .checked_div(4096)
-            .unwrap_or_default()
-            .saturating_mul(4096)
-    }
-}
-
-fn task_cache_reserved_bytes(task: &TaskRecord) -> u64 {
-    task.cache_files
-        .iter()
-        .filter_map(|index| {
-            let entry = task.manifest.entries.get(*index)?;
-            let relayed = task.relayed.get(*index).copied().unwrap_or_default();
-            (!entry.directory && entry.size > 0 && relayed < entry.size)
-                .then(|| recovery::reservation_bytes(entry.size))
-        })
-        .fold(0u64, u64::saturating_add)
-}
-
-fn effective_cache_total(free: u64, volume_total: u64, min_free: u64) -> u64 {
-    crate::tuning::CACHE_MAX_BYTES
-        .min(volume_total)
-        .min(free.saturating_sub(min_free))
-}
-
-fn cache_candidate_fits(size: u64, planned: u64, file_limit: u64, capacity: u64) -> bool {
-    size > 0
-        && size <= file_limit
-        && planned.saturating_add(recovery::reservation_bytes(size)) <= capacity
-}
-
 /// 发送端同时保留的读句柄上限。见 [`crate::tuning::SEND_HANDLES_LIMIT`]。
 pub(crate) const SEND_HANDLES_LIMIT: usize = crate::tuning::SEND_HANDLES_LIMIT;
-
-/// 缓存中转的只读标量视图：供转写调度与 `commit` 判定使用，**不加载清单明细**。
-/// 全部字段来自 `TaskRecord` 的持久化标量，因此构造与使用都是 O(1)。
-pub(crate) struct RelayState {
-    pub digest: String,
-    pub status: String,
-    pub use_cache: bool,
-    /// 当前已收到的清单条目数；接收清单时会持续增长。
-    pub file_count: usize,
-    /// 转写错误（`None` 表示正常）；转写失败后调度器不再重试。
-    pub error: Option<String>,
-    pub completed_count: usize,
-    pub chunk_count: usize,
-    pub completed_bytes: u64,
-    pub relayed_total: u64,
-    pub relay_target_bytes: u64,
-    pub cache_plan_revision: u64,
-}
-
-/// 转写任务所需的只读计划：每个文件条目、块基址、目标路径与已转写进度一次取齐。
-/// 仅在转写任务启动时取一次；条目与目标在 `decide` 后不再变化。
-pub(crate) struct RelayPlan {
-    pub digest: String,
-    pub use_cache: bool,
-    pub cache_files: BTreeSet<usize>,
-    pub cache_plan_revision: u64,
-    pub entries: Vec<FileEntry>,
-    pub bases: Vec<usize>,
-    pub chunk_size: u64,
-    pub targets: Vec<Option<String>>,
-}
 
 /// 单个任务的运行期状态（持久化记录之外的运行时资源）。
 ///
 /// 以前这些是 7 张按任务 ID 索引的独立集合（gates / active / write_pending /
-/// relay_active / committing / send_files / receive_files），各自清理、各自成键，
+/// committing / send_files / receive_files），各自清理、各自成键，
 /// 生命周期与锁顺序只能靠人记。现在收敛成一个结构体：任务结束调用
 /// [`TransferService::release_runtime`] 即整体释放。
 pub(crate) struct TaskRuntime {
@@ -128,22 +49,22 @@ pub(crate) struct TaskRuntime {
     pub(crate) gate: Arc<AsyncMutex<()>>,
     /// 是否有发送任务正在运行该任务。
     pub(crate) active: AtomicBool,
-    /// 已入队但尚未落盘并记录的块下标。
-    /// 同时用于：接收路径去重、`commit` 等待本任务排空。
+    /// 已入队但尚未落盘的块下标。
+    /// 用于接收路径去重和 `commit` 等待本任务排空；持久化完成状态单独记录。
     pub(crate) write_pending: Mutex<HashSet<usize>>,
-    /// 缓存→目标盘的转写任务是否正在运行。
-    pub(crate) relay_active: AtomicBool,
-    pub(crate) relay_progress: AtomicU64,
+    pub(crate) write_pending_per_file: Mutex<HashMap<usize, usize>>,
+    /// File-end messages waiting for their write lane to close and publish the file.
+    pub(crate) file_end_pending: Mutex<HashMap<usize, usize>>,
     /// 是否正在执行提交。提交要对每个文件做 rename，可能持续很久，
     /// 因此提交期间**不持有**任务锁，只用该标志避免并发重复提交。
     pub(crate) committing: AtomicBool,
     /// 发送端读句柄（文件序号 → File）。同一文件的连续分块复用同一句柄，
     /// 机械盘才能保持顺序预读；总量有上限，超出即按任务回收。
-    pub(crate) send_files: Mutex<HashMap<usize, Arc<AsyncMutex<tokio::fs::File>>>>,
+    pub(crate) send_files: Mutex<HashMap<usize, Arc<AsyncMutex<source::SourceReadHandle>>>>,
+    /// 已确认发送块的本地续传检查点；跨文件批量写入 SQLite。
+    pub(crate) sent_chunk_checkpoints: Mutex<Vec<usize>>,
     /// 接收端目标盘写句柄（文件序号 → File）。
     pub(crate) receive_files: Mutex<HashMap<usize, Arc<AsyncMutex<tokio::fs::File>>>>,
-    /// 文件因缓存空间不足被重置后，等待发送端开始整文件重传。
-    pub(crate) cache_fallback_pending: Mutex<HashSet<usize>>,
 }
 
 impl Default for TaskRuntime {
@@ -156,12 +77,12 @@ impl Default for TaskRuntime {
             gate: Arc::default(),
             active: AtomicBool::new(false),
             write_pending: Mutex::default(),
-            relay_active: AtomicBool::new(false),
-            relay_progress: AtomicU64::new(0),
+            write_pending_per_file: Mutex::default(),
+            file_end_pending: Mutex::default(),
             committing: AtomicBool::new(false),
             send_files: Mutex::default(),
+            sent_chunk_checkpoints: Mutex::default(),
             receive_files: Mutex::default(),
-            cache_fallback_pending: Mutex::default(),
         }
     }
 }
@@ -172,173 +93,34 @@ pub struct TransferService {
     /// 按任务 ID 的运行期资源；随任务结束释放。
     runtime: Mutex<HashMap<String, Arc<TaskRuntime>>>,
     scheduler: Arc<Semaphore>,
-    pub(crate) destination_writer: AsyncMutex<()>,
-    pub(crate) cache_admission: AsyncMutex<()>,
+    /// Allows unrelated files to publish concurrently while task-wide recovery,
+    /// cancellation, and commit operations retain exclusive filesystem access.
+    pub(crate) destination_writer: AsyncRwLock<()>,
+    /// File-level publication locks prevent concurrent tasks from racing on a
+    /// shared target path without serializing unrelated files.
+    destination_file_writers: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
     pub(crate) shutdown: tokio_util::sync::CancellationToken,
     /// 接收写入队列（有界，满时背压接收路径）。见 `write_queue` 模块。
-    pub(crate) write_tx: mpsc::Sender<write_queue::PendingChunk>,
-    /// 当前按安装盘符解析的固定缓存目录。
-    pub(crate) cache_root: Mutex<Option<PathBuf>>,
-    /// 已选择缓存模式的任务固定使用原目录，避免运行中切换目录导致分块散落。
-    task_cache_roots: Mutex<HashMap<String, PathBuf>>,
+    pub(crate) write_tx: mpsc::Sender<write_queue::WriteCommand>,
+    pub(crate) receive_state_tx: mpsc::Sender<receive_state::PendingChunkState>,
 }
 impl TransferService {
-    pub(crate) async fn cache_budget(&self, root: &std::path::Path) -> AppResult<CacheBudget> {
-        let root = root.to_path_buf();
-        let (free, total_space) = tokio::task::spawn_blocking(move || {
-            Ok::<_, std::io::Error>((fs2::available_space(&root)?, fs2::total_space(&root)?))
-        })
-        .await
-        .map_err(|error| AppError::Other(error.to_string()))??;
-        let min_free = (total_space / 50)
-            .max(crate::tuning::CACHE_MIN_FREE_FLOOR_BYTES)
-            .min(crate::tuning::CACHE_MIN_FREE_CEILING_BYTES)
-            .min(total_space / 2);
-        let total = effective_cache_total(free, total_space, min_free);
-        let half = total / 2;
-        Ok(CacheBudget {
-            total,
-            receive: half,
-            assemble: total.saturating_sub(half),
-            free,
-            min_free,
-        })
+    pub(crate) fn destination_file_writer(&self, target: &std::path::Path) -> Arc<AsyncMutex<()>> {
+        let target = if cfg!(windows) {
+            PathBuf::from(target.to_string_lossy().to_lowercase())
+        } else {
+            target.to_path_buf()
+        };
+        let mut writers = locks::lock(&self.destination_file_writers);
+        writers.retain(|_, writer| writer.strong_count() > 0);
+        if let Some(writer) = writers.get(&target).and_then(Weak::upgrade) {
+            return writer;
+        }
+        let writer = Arc::new(AsyncMutex::new(()));
+        writers.insert(target, Arc::downgrade(&writer));
+        writer
     }
 
-    pub(crate) async fn wait_for_cache_space(&self, id: &str, bytes: u64) -> AppResult<bool> {
-        let Some(root) = self.cache_root_for_task(id) else {
-            return Ok(false);
-        };
-        let stats_root = root.clone();
-        let Ok(Ok(total_space)) = tokio::task::spawn_blocking(move || fs2::total_space(&stats_root)).await else {
-            return Ok(false);
-        };
-        let min_free = (total_space / 50)
-            .max(crate::tuning::CACHE_MIN_FREE_FLOOR_BYTES)
-            .min(crate::tuning::CACHE_MIN_FREE_CEILING_BYTES)
-            .min(total_space / 2);
-        if !recovery::processing(&self.status_of(id)?) {
-            return Ok(false);
-        }
-        let probe_root = root.clone();
-        let Ok(Ok(free)) = tokio::task::spawn_blocking(move || fs2::available_space(&probe_root)).await else {
-            return Ok(false);
-        };
-        Ok(free >= min_free.saturating_add(bytes))
-    }
-
-    pub(crate) async fn extend_cache_plan(&self, id: &str, first: usize) -> AppResult<()> {
-        let Some(cache_root) = self.cache_root_for_task(id) else {
-            return Ok(());
-        };
-        let budget = self.cache_budget(&cache_root).await?;
-        let file_limit = budget.max_file_size();
-        let capacity = budget.receive.min(budget.assemble);
-        let mut map = locks::lock(&self.tasks);
-        let task = map
-            .get_mut(id)
-            .ok_or_else(|| AppError::NotFound("Task not found".into()))?;
-        if task.scan_complete || task.destination.is_none() {
-            return Ok(());
-        }
-        let mut planned = task_cache_reserved_bytes(task);
-        let mut added_files = 0usize;
-        let mut added_bytes = 0u64;
-        for index in first..task.manifest.entries.len() {
-            let Some(entry) = task.manifest.entries.get(index) else {
-                continue;
-            };
-            if entry.directory
-                || entry.size == 0
-                || task.targets.get(index).and_then(Option::as_ref).is_none()
-                || task.cache_files.contains(&index)
-            {
-                continue;
-            }
-            let reserve = recovery::reservation_bytes(entry.size);
-            if cache_candidate_fits(entry.size, planned, file_limit, capacity) {
-                task.cache_files.insert(index);
-                planned = planned.saturating_add(reserve);
-                added_files = added_files.saturating_add(1);
-                added_bytes = added_bytes.saturating_add(entry.size);
-            }
-        }
-        if added_files > 0 {
-            task.use_cache = true;
-            task.relay_target_bytes = task.relay_target_bytes.saturating_add(added_bytes);
-            task.cache_plan_revision = task.cache_plan_revision.wrapping_add(1);
-            task.updated_at = chrono::Utc::now().to_rfc3339();
-            self.persist(task)?;
-            tracing::debug!(task = %id, added_files, added_bytes, file_limit_bytes = file_limit, "Cache plan extended using the current free-space budget");
-        }
-        Ok(())
-    }
-    pub(crate) async fn refresh_cache_plan(&self, id: &str) -> AppResult<()> {
-        let task = self.record(id)?;
-        if task.destination.is_none() {
-            return Ok(());
-        }
-        let Some(cache) = self.cache_root_for_task(id) else {
-            return Ok(());
-        };
-        let budget = self.cache_budget(&cache).await?;
-        let file_limit = budget.max_file_size();
-        let capacity = budget.receive.min(budget.assemble);
-        let direct_files: HashSet<usize> = self.app.db.with_conn(|db| {
-            let mut statement = db.prepare(
-                "SELECT file_index FROM transfer_file_journal WHERE task_id=?1 AND state='direct'",
-            )?;
-            let rows = statement.query_map([id], |row| Ok(row.get::<_, i64>(0)? as usize))?;
-            Ok(rows.collect::<Result<_, _>>()?)
-        })?;
-        let mut selected = task.cache_files.clone();
-        let mut planned = task_cache_reserved_bytes(&task);
-        selected.retain(|index| {
-            task.manifest
-                .entries
-                .get(*index)
-                .is_some_and(|entry| !entry.directory && entry.size > 0)
-        });
-        for (index, entry) in task.manifest.entries.iter().enumerate() {
-            if entry.directory
-                || entry.size == 0
-                || task.targets.get(index).and_then(Option::as_ref).is_none()
-            {
-                continue;
-            }
-            let reserve = recovery::reservation_bytes(entry.size);
-            let base = task.manifest.file_base(index);
-            let end = base.saturating_add(entry.size.div_ceil(task.chunk_size) as usize);
-            let has_received_chunks = task.completed.range(base..end).next().is_some();
-            if !selected.contains(&index)
-                && !direct_files.contains(&index)
-                && !has_received_chunks
-                && cache_candidate_fits(entry.size, planned, file_limit, capacity)
-            {
-                selected.insert(index);
-                planned = planned.saturating_add(reserve);
-            }
-        }
-        let target_bytes: u64 = selected
-            .iter()
-            .filter_map(|i| task.manifest.entries.get(*i))
-            .map(|e| e.size)
-            .sum();
-        let changed = selected != task.cache_files;
-        self.edit(id, |record| {
-            record.cache_files = selected.clone();
-            record.use_cache = !selected.is_empty();
-            record.relay_target_bytes = target_bytes;
-            if changed {
-                record.cache_plan_revision = record.cache_plan_revision.wrapping_add(1);
-            }
-            if record.relayed.len() < record.manifest.entries.len() {
-                record.relayed.resize(record.manifest.entries.len(), 0);
-            }
-        })?;
-        locks::lock(&self.task_cache_roots).insert(id.to_string(), cache);
-        Ok(())
-    }
     pub fn new(app: Arc<AppService>) -> AppResult<Arc<Self>> {
         let records: Vec<String> = app.db.with_conn(|conn| {
             let mut stmt = conn.prepare("SELECT record FROM transfer_tasks")?;
@@ -423,73 +205,38 @@ impl TransferService {
             tasks.insert(task.id.clone(), task);
         }
         let (write_tx, write_rx) = mpsc::channel(write_queue::QUEUE_CHUNKS);
-        // 没有未完成的缓存任务时不去触碰缓存目录：目录只在真正有任务使用时创建。
-        let has_cached_tasks = tasks.values().any(|task| {
-            task.direction == "receive"
-                && task.use_cache
-                && ![
-                    "completed",
-                    "cancelled",
-                    "rejected",
-                    "partial_completed",
-                    "incompatible",
-                ]
-                .contains(&task.status.as_str())
-        });
-        let cache_root = if has_cached_tasks {
-            relay::resolve_cache_root(&app)
-        } else {
-            None
-        };
-        let task_cache_roots = tasks
-            .values()
-            .filter(|task| {
-                task.direction == "receive"
-                    && task.use_cache
-                    && ![
-                        "completed",
-                        "cancelled",
-                        "rejected",
-                        "partial_completed",
-                        "incompatible",
-                    ]
-                    .contains(&task.status.as_str())
-            })
-            .filter_map(|task| cache_root.clone().map(|root| (task.id.clone(), root)))
-            .collect();
+        let (receive_state_tx, receive_state_rx) = mpsc::channel(crate::tuning::QUEUE_CHUNKS);
         let service = Arc::new(Self {
             app,
             tasks: Mutex::new(tasks),
             runtime: Mutex::new(HashMap::new()),
             scheduler: Arc::new(Semaphore::new(crate::tuning::MAX_ACTIVE_SENDS)),
-            destination_writer: AsyncMutex::new(()),
-            cache_admission: AsyncMutex::new(()),
+            destination_writer: AsyncRwLock::new(()),
+            destination_file_writers: Mutex::default(),
             shutdown: tokio_util::sync::CancellationToken::new(),
             write_tx,
-            cache_root: Mutex::new(cache_root.clone()),
-            task_cache_roots: Mutex::new(task_cache_roots),
+            receive_state_tx,
         });
         service.init_file_journal()?;
         write_queue::spawn(Arc::clone(&service), write_rx);
-        relay::spawn(Arc::clone(&service));
-        relay::sweep(&service);
+        receive_state::spawn(Arc::clone(&service), receive_state_rx);
         Ok(service)
     }
-    /// 全部接收任务的 ID（供转写调度器扫描）。
-    pub(crate) fn receive_ids(&self) -> Vec<String> {
-        self.tasks
-            .lock_or_recover()
-            .values()
-            .filter(|t| t.direction == "receive")
-            .map(|t| t.id.clone())
-            .collect()
-    }
     pub fn snapshots(&self) -> Vec<TaskSnapshot> {
-        let mut tasks = self
+        let tasks = self
             .tasks
             .lock_or_recover()
             .values()
-            .map(TaskRecord::snapshot)
+            .map(|task| (task.snapshot(), task.status == "completed"))
+            .collect::<Vec<_>>();
+        let mut tasks = tasks
+            .into_iter()
+            .map(|(mut snapshot, is_completed)| {
+                if is_completed {
+                    snapshot.completed_bytes = snapshot.total_bytes;
+                }
+                snapshot
+            })
             .collect::<Vec<_>>();
         tasks.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         tasks
@@ -544,7 +291,7 @@ impl TransferService {
                 rusqlite::params![task.id, json],
             )?;
             if !task.manifest.entries.is_empty() {
-                let mut stmt = tx.prepare("INSERT OR REPLACE INTO task_entries(task_id,index_no,path,size,modified_ms,directory,name,cache_name) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
+                let mut stmt = tx.prepare("INSERT OR REPLACE INTO task_entries(task_id,index_no,path,size,modified_ms,directory,name) VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
                 for (i, entry) in task.manifest.entries.iter().enumerate() {
                     stmt.execute(rusqlite::params![
                         task.id,
@@ -553,8 +300,7 @@ impl TransferService {
                         entry.size as i64,
                         entry.modified_ms as i64,
                         entry.directory as i64,
-                        entry.name,
-                        entry.cache_name
+                        entry.name
                     ])?;
                 }
             }
@@ -582,7 +328,7 @@ impl TransferService {
         entries: &[FileEntry],
     ) -> AppResult<()> {
         self.app.db.with_transaction(|tx| {
-            let mut stmt = tx.prepare("INSERT OR REPLACE INTO task_entries(task_id,index_no,path,size,modified_ms,directory,name,cache_name) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
+            let mut stmt = tx.prepare("INSERT OR REPLACE INTO task_entries(task_id,index_no,path,size,modified_ms,directory,name) VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
             for (i, e) in entries.iter().enumerate() {
                 stmt.execute(rusqlite::params![
                     id,
@@ -591,12 +337,12 @@ impl TransferService {
                     e.size as i64,
                     e.modified_ms as i64,
                     e.directory as i64,
-                    e.name,
-                    e.cache_name
+                    e.name
                 ])?;
             }
             Ok(())
-        })
+        })?;
+        Ok(())
     }
     pub(crate) fn update_scan_progress(
         &self,
@@ -698,7 +444,9 @@ impl TransferService {
         task.directory_count = directories;
         task.scan_progress_count = task.scan_progress_count.max(task.file_count);
         task.scan_progress_directories = task.scan_progress_directories.max(directories);
-        task.total_size = total_size;
+        // Keep the pre-scan total stable while the detailed manifest is streamed;
+        // the final manifest replaces it in `finish_source_scan`.
+        task.total_size = task.total_size.max(total_size);
         task.chunk_count = chunk_count;
         task.scan_last_seq = task.file_count;
         task.scan_last_path = entries
@@ -767,8 +515,8 @@ impl TransferService {
             .iter()
             .filter(|entry| entry.directory)
             .count();
-        task.scan_progress_count = task.scan_progress_count.max(task.file_count);
-        task.scan_progress_directories = task.scan_progress_directories.max(task.directory_count);
+        task.scan_progress_count = task.file_count;
+        task.scan_progress_directories = task.directory_count;
         task.total_size = task.manifest.total();
         task.chunk_count = task.manifest.chunk_count();
         task.digest = digest;
@@ -836,32 +584,35 @@ impl TransferService {
         if current.bulk_loaded() {
             return Ok(());
         }
+        // A manifest page or receive decision may have advanced while reading SQLite.
+        if current.file_count != base.file_count
+            || current.state_revision != base.state_revision
+            || current.updated_at != base.updated_at
+        {
+            return self.load_bulk_locked(&mut map, id);
+        }
         // 只采用明细与由明细重算的标量；其它字段（状态、错误、事件、决策）保持当前值。
         current.manifest = loaded.manifest;
         if current.file_name.is_empty() {
             current.file_name = loaded.file_name;
         }
-        current.cache_name_seq = loaded.cache_name_seq;
         current.targets = loaded.targets;
         current.completed = loaded.completed;
         current.skipped_files = loaded.skipped_files;
-        current.relayed = loaded.relayed;
         current.file_count = loaded.file_count;
         current.directory_count = loaded.directory_count;
         current.total_size = loaded.total_size;
         current.chunk_count = loaded.chunk_count;
         current.completed_count = loaded.completed_count;
         current.completed_bytes = loaded.completed_bytes;
-        current.relayed_total = loaded.relayed_total;
         current.skipped_bytes = loaded.skipped_bytes;
-        current.relay_target_bytes = loaded.relay_target_bytes;
         Ok(())
     }
     /// 从明细表读取运行期 bulk，并据表内容重算汇总标量（表为唯一权威）。
     fn read_bulk(&self, base: &TaskRecord) -> AppResult<TaskRecord> {
         let mut task = base.clone();
         let entries = self.app.db.with_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT path,size,modified_ms,directory,name,cache_name FROM task_entries WHERE task_id=?1 ORDER BY index_no")?;
+            let mut stmt = conn.prepare("SELECT path,size,modified_ms,directory,name FROM task_entries WHERE task_id=?1 ORDER BY index_no")?;
             let rows = stmt.query_map([base.id.as_str()], |r| {
                 Ok(FileEntry {
                     path: r.get(0)?,
@@ -869,7 +620,6 @@ impl TransferService {
                     modified_ms: r.get::<_, i64>(2)? as u64,
                     directory: r.get::<_, i64>(3)? != 0,
                     name: r.get(4)?,
-                    cache_name: r.get(5)?,
                 })
             })?;
             let mut entries = Vec::new();
@@ -882,17 +632,21 @@ impl TransferService {
         if task.file_name.is_empty() {
             task.refresh_file_name();
         }
-        // 缓存名称的去重计数由清单本身重建：重启后新到达的分页继续沿用同一序号。
-        task.cache_name_seq = paths::rebuild_cache_name_seq(&task.manifest.entries);
         // 汇总标量：**仅在清单完整时**按明细重算。残缺清单（清单传输中断）不得覆盖
         // 标量，否则 `file_count` 会被截断成已收片段数，导致「是否收齐」被误判。
         if task.manifest.entries.len() == base.file_count {
             task.file_count = task.manifest.entries.len();
             task.directory_count = task.manifest.entries.iter().filter(|e| e.directory).count();
-            task.total_size = task.manifest.total();
-            task.chunk_count = task.manifest.chunk_count();
+            if base.direction == "send" {
+                task.total_size = task.manifest.total();
+                task.chunk_count = task.manifest.chunk_count();
+            } else {
+                // 接收端路径清单不含单文件大小；总量来自发送端扫描摘要，块数在收块时增长。
+                task.total_size = base.total_size;
+                task.chunk_count = base.chunk_count;
+            }
         }
-        let (completed, skipped, targets, relayed) = self.app.db.with_conn(|conn| {
+        let (completed, skipped, targets) = self.app.db.with_conn(|conn| {
             let mut completed = BTreeSet::new();
             {
                 let mut stmt =
@@ -930,56 +684,42 @@ impl TransferService {
                     }
                 }
             }
-            let mut relayed = vec![0u64; base.file_count.max(task.relayed.len())];
-            {
-                let mut stmt =
-                    conn.prepare("SELECT file_index,relayed FROM task_relay WHERE task_id=?1")?;
-                let rows = stmt.query_map([base.id.as_str()], |r| {
-                    Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as u64))
-                })?;
-                for row in rows {
-                    let (i, value) = row?;
-                    if let Some(slot) = relayed.get_mut(i) {
-                        *slot = value;
-                    }
-                }
-            }
-            Ok((completed, skipped, targets, relayed))
+            Ok((completed, skipped, targets))
         })?;
         task.completed = completed;
         task.skipped_files = skipped;
         task.targets = targets;
-        task.relayed = relayed;
         // 汇总标量一律按表重算，避免与明细不一致。
         task.completed_count = task.completed.len();
-        task.completed_bytes = task
-            .completed
-            .iter()
-            .filter_map(|i| task.manifest.chunk(*i))
-            .filter(|c| !task.skipped_files.contains(&c.file))
-            .map(|c| c.length as u64)
-            .sum();
-        task.relayed_total = task.relayed.iter().copied().sum();
+        task.completed_bytes = if task.direction == "receive" {
+            self.app.db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COALESCE(SUM(length),0) FROM task_chunk_map m
+                     WHERE m.task_id=?1 AND NOT EXISTS (
+                         SELECT 1 FROM task_skipped s WHERE s.task_id=m.task_id AND s.file_index=m.file_index
+                     )",
+                    [base.id.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )? as u64)
+            })?
+        } else {
+            task.completed
+                .iter()
+                .filter_map(|i| task.manifest.chunk(*i))
+                .filter(|c| !task.skipped_files.contains(&c.file))
+                .map(|c| c.length as u64)
+                .sum()
+        };
         task.skipped_bytes = task
             .skipped_files
             .iter()
             .filter_map(|i| task.manifest.entries.get(*i))
             .map(|e| e.size)
             .sum();
-        task.relay_target_bytes = task
-            .manifest
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(i, e)| {
-                !e.directory && e.size > 0 && task.targets.get(*i).is_some_and(Option::is_some)
-            })
-            .map(|(_, e)| e.size)
-            .sum();
         Ok(task)
     }
-    /// 记录一个「真正落盘完成」的块：内存去重 + 增量写 `task_chunks` + 推进进度标量。
-    /// 不克隆清单明细，也不重写整份进度集合，因此对百万级清单仍是 O(1)。
+    /// 记录一个已发送块：内存去重 + 增量写 `task_chunks` + 推进进度标量。
+    #[cfg(test)]
     pub(crate) fn mark_chunk_done(&self, id: &str, index: usize, bytes: u64) -> AppResult<bool> {
         self.ensure_bulk(id)?;
         let mut map = locks::lock(&self.tasks);
@@ -1031,45 +771,189 @@ impl TransferService {
         }
         Ok(true)
     }
-    /// 记录缓存中转的转写进度（只写非零行；进度以 `task_relay` 表为权威）。
-    pub(crate) fn set_relayed(&self, id: &str, file: usize, bytes: u64) -> AppResult<()> {
+
+    /// Update sender progress for an acknowledged chunk without synchronously writing SQLite.
+    /// The receiver's persisted chunk map is authoritative during resume; callers batch these
+    /// sender-side checkpoints and persist them before the file-end/commit barrier.
+    pub(crate) fn mark_sent_chunk_in_memory(
+        &self,
+        id: &str,
+        index: usize,
+        bytes: u64,
+    ) -> AppResult<bool> {
         self.ensure_bulk(id)?;
         let mut map = locks::lock(&self.tasks);
         self.load_bulk_locked(&mut map, id)?;
         let task = map
             .get_mut(id)
             .ok_or_else(|| AppError::NotFound("Task not found".into()))?;
-        if file >= task.file_count {
-            return Err(AppError::BadRequest("Invalid relay file index".into()));
+        if !task.completed.insert(index) {
+            return Ok(false);
         }
-        if task.relayed.len() < task.file_count {
-            task.relayed.resize(task.file_count, 0);
+        task.completed_count = task.completed.len();
+        task.completed_bytes = task.completed_bytes.saturating_add(bytes);
+        if ["queued", "connecting", "waiting", "accepted"].contains(&task.status.as_str()) {
+            task.status = "transferring".into();
+            task.event("File data transfer started");
         }
-        let old = task.relayed.get(file).copied().unwrap_or(0);
-        if bytes <= old {
+        Ok(true)
+    }
+
+    /// Persist a batch of sender ACK checkpoints with one SQLite transaction.
+    pub(crate) fn persist_sent_chunks(&self, id: &str, indices: &[usize]) -> AppResult<()> {
+        self.persist_sent_chunks_inner(id, indices, false)
+    }
+
+    /// Persist the remaining sender checkpoints at the end of a successful send phase.
+    pub(crate) fn flush_sent_chunks(&self, id: &str) -> AppResult<()> {
+        self.persist_sent_chunks_inner(id, &[], true)
+    }
+
+    fn persist_sent_chunks_inner(&self, id: &str, indices: &[usize], force: bool) -> AppResult<()> {
+        self.ensure_bulk(id)?;
+        let runtime = self.runtime(id);
+        let batch = {
+            let mut pending = locks::lock(&runtime.sent_chunk_checkpoints);
+            pending.extend_from_slice(indices);
+            if !force && pending.len() < crate::tuning::SEND_CHECKPOINT_BATCH_SIZE {
+                return Ok(());
+            }
+            std::mem::take(&mut *pending)
+        };
+        if batch.is_empty() {
             return Ok(());
         }
-        let old_total = task.relayed_total;
-        let old_updated_at = task.updated_at.clone();
-        task.relayed_total = task.relayed_total.saturating_add(bytes - old);
-        task.relayed[file] = bytes;
-        task.updated_at = chrono::Utc::now().to_rfc3339();
-        let persisted = self.app.db.with_transaction(|tx| {
-            tx.execute(
-                "INSERT INTO task_relay(task_id,file_index,relayed) VALUES(?1,?2,?3) ON CONFLICT(task_id,file_index) DO UPDATE SET relayed=excluded.relayed",
-                rusqlite::params![id, file as i64, bytes as i64],
-            )?;
+
+        let result = (|| {
+            let mut map = locks::lock(&self.tasks);
+            self.load_bulk_locked(&mut map, id)?;
+            let task = map
+                .get_mut(id)
+                .ok_or_else(|| AppError::NotFound("Task not found".into()))?;
+            task.updated_at = chrono::Utc::now().to_rfc3339();
+            let json = serde_json::to_string(&*task)?;
+            self.app.db.with_transaction(|tx| {
+                for index in &batch {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO task_chunks(task_id,chunk_index) VALUES(?1,?2)",
+                        rusqlite::params![id, *index as i64],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE transfer_tasks SET record=?1 WHERE id=?2",
+                    rusqlite::params![json, id],
+                )?;
+                Ok(())
+            })?;
             Ok(())
-        });
-        if let Err(error) = persisted {
-            task.relayed[file] = old;
-            task.relayed_total = old_total;
-            task.updated_at = old_updated_at;
+        })();
+        if let Err(error) = result {
+            locks::lock(&runtime.sent_chunk_checkpoints).extend(batch);
             return Err(error);
         }
         Ok(())
     }
-    /// 标记文件被跳过（源文件变化）：内存 + `task_skipped`/`task_chunks`/`task_targets` 增量写入。
+
+    /// 接收数据块完成内存校验并进入有界队列后，立即持久化该块的续传状态。
+    pub(crate) async fn persist_received_chunk(
+        &self,
+        id: &str,
+        index: usize,
+        file: usize,
+        offset: u64,
+        bytes: u64,
+    ) -> AppResult<bool> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.receive_state_tx
+            .send(receive_state::PendingChunkState {
+                task_id: id.to_string(),
+                index,
+                file,
+                offset,
+                bytes,
+                reply,
+            })
+            .await
+            .map_err(|_| AppError::Other("Receive state queue is closed".into()))?;
+        result
+            .await
+            .map_err(|_| AppError::Other("Receive state writer stopped".into()))?
+            .map_err(AppError::Other)
+    }
+
+    fn persist_received_chunks_batch(
+        &self,
+        chunks: &[receive_state::ChunkStateRecord],
+    ) -> AppResult<Vec<bool>> {
+        let mut task_ids = chunks
+            .iter()
+            .map(|chunk| chunk.task_id.as_str())
+            .collect::<Vec<_>>();
+        task_ids.sort_unstable();
+        task_ids.dedup();
+        for id in &task_ids {
+            self.ensure_bulk(id)?;
+        }
+
+        let mut tasks = locks::lock(&self.tasks);
+        for id in &task_ids {
+            self.load_bulk_locked(&mut tasks, id)?;
+        }
+        let mut inserted = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let task = tasks
+                .get(&chunk.task_id)
+                .ok_or_else(|| AppError::NotFound("Task not found".into()))?;
+            if chunk.file >= task.manifest.entries.len()
+                || task.manifest.entries[chunk.file].directory
+            {
+                return Err(AppError::BadRequest("Invalid file index".into()));
+            }
+            inserted.push(!task.completed.contains(&chunk.index));
+        }
+
+        self.app.db.with_transaction(|tx| {
+            let mut chunk_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO task_chunks(task_id,chunk_index) VALUES(?1,?2)",
+            )?;
+            let mut map_stmt = tx.prepare_cached(
+                "INSERT INTO task_chunk_map(task_id,chunk_index,file_index,offset,length) VALUES(?1,?2,?3,?4,?5)",
+            )?;
+            for (chunk, is_new) in chunks.iter().zip(&inserted) {
+                if !is_new {
+                    continue;
+                }
+                chunk_stmt.execute(rusqlite::params![chunk.task_id, chunk.index as i64])?;
+                map_stmt.execute(rusqlite::params![
+                    chunk.task_id,
+                    chunk.index as i64,
+                    chunk.file as i64,
+                    chunk.offset as i64,
+                    chunk.bytes as i64
+                ])?;
+            }
+            Ok(())
+        })?;
+
+        let updated_at = chrono::Utc::now().to_rfc3339();
+        for (chunk, is_new) in chunks.iter().zip(&inserted) {
+            if !is_new {
+                continue;
+            }
+            let task = tasks
+                .get_mut(&chunk.task_id)
+                .expect("validated task remains present while locked");
+            task.completed.insert(chunk.index);
+            task.completed_count = task.completed.len();
+            task.chunk_count = task.chunk_count.max(chunk.index.saturating_add(1));
+            if !task.skipped_files.contains(&chunk.file) {
+                task.completed_bytes = task.completed_bytes.saturating_add(chunk.bytes);
+            }
+            task.updated_at.clone_from(&updated_at);
+        }
+        Ok(inserted)
+    }
+
     pub(crate) fn mark_skipped(&self, id: &str, file: usize) -> AppResult<()> {
         self.mark_skipped_with_reason(id, file, "Source file changed")
     }
@@ -1180,12 +1064,28 @@ impl TransferService {
             }
             return Err(error);
         }
+        drop(map);
         Ok(())
     }
     /// `decide` 后把内存中的「目标路径 + 已完成集合 + 转写目标字节数」整体写回明细表。
     pub(crate) fn save_decision(&self, id: &str) -> AppResult<()> {
-        let task = self.record(id)?;
+        let mut map = locks::lock(&self.tasks);
+        self.load_bulk_locked(&mut map, id)?;
+        let task = map.get(id).ok_or_else(|| AppError::NotFound("Task not found".into()))?;
+        self.persist_decision(task)
+    }
+
+    fn persist_decision(&self, task: &TaskRecord) -> AppResult<()> {
+        let id = task.id.as_str();
+        let json = serde_json::to_string(task)?;
         self.app.db.with_transaction(|tx| {
+            tx.execute("UPDATE transfer_tasks SET record=?2 WHERE id=?1", [id, json.as_str()])?;
+            for file in &task.skipped_files {
+                tx.execute(
+                    "INSERT OR IGNORE INTO task_skipped(task_id,file_index) VALUES(?1,?2)",
+                    rusqlite::params![id, *file as i64],
+                )?;
+            }
             tx.execute("DELETE FROM task_targets WHERE task_id=?1", [id])?;
             tx.execute("DELETE FROM task_chunks WHERE task_id=?1", [id])?;
             {
@@ -1206,7 +1106,8 @@ impl TransferService {
                 }
             }
             Ok(())
-        })
+        })?;
+        Ok(())
     }
     /// 只读的状态（热路径用，不加载明细）。
     pub(crate) fn status_of(&self, id: &str) -> AppResult<String> {
@@ -1265,6 +1166,8 @@ impl TransferService {
             let json = serde_json::to_string(&*task)?;
             let persisted = self.app.db.with_transaction(|tx| {
                 tx.execute("DELETE FROM task_entries WHERE task_id=?1", [id])?;
+                tx.execute("DELETE FROM task_chunks WHERE task_id=?1", [id])?;
+                tx.execute("DELETE FROM task_chunk_map WHERE task_id=?1", [id])?;
                 tx.execute(
                     "UPDATE transfer_tasks SET record=?1 WHERE id=?2",
                     rusqlite::params![json, id],
@@ -1302,7 +1205,7 @@ impl TransferService {
                 [id],
                 |r| r.get(0),
             )?;
-            let mut stmt = conn.prepare("SELECT path,size,modified_ms,directory,name,cache_name FROM task_entries WHERE task_id=?1 ORDER BY index_no LIMIT ?2 OFFSET ?3")?;
+            let mut stmt = conn.prepare("SELECT path,size,modified_ms,directory,name FROM task_entries WHERE task_id=?1 ORDER BY index_no LIMIT ?2 OFFSET ?3")?;
             let rows = stmt.query_map(rusqlite::params![id, limit as i64, offset as i64], |r| {
                 Ok(FileEntry {
                     path: r.get(0)?,
@@ -1310,7 +1213,6 @@ impl TransferService {
                     modified_ms: r.get::<_, i64>(2)? as u64,
                     directory: r.get::<_, i64>(3)? != 0,
                     name: r.get(4)?,
-                    cache_name: r.get(5)?,
                 })
             })?;
             let mut entries = Vec::new();
@@ -1320,68 +1222,157 @@ impl TransferService {
             Ok((entries, total as usize))
         })
     }
-    /// 缓存中转相关标量：用于触发与完成判定，O(1) 且不加载明细。
-    pub(crate) fn relay_state(&self, id: &str) -> AppResult<RelayState> {
-        let map = locks::lock(&self.tasks);
-        let task = map
-            .get(id)
-            .ok_or_else(|| AppError::NotFound("Task not found".into()))?;
-        Ok(RelayState {
-            digest: task.digest.clone(),
-            status: task.status.clone(),
-            use_cache: task.use_cache,
-            file_count: task.file_count,
-            error: task.error.clone(),
-            completed_count: task.completed_count,
-            chunk_count: task.chunk_count,
-            completed_bytes: task.completed_bytes,
-            relayed_total: task.relayed_total,
-            relay_target_bytes: task.relay_target_bytes,
-            cache_plan_revision: task.cache_plan_revision,
-        })
-    }
-    /// 转写任务需要的只读计划（每文件条目、块基址、目标路径），一次取齐。
-    /// 已转写进度不在此缓存，转写循环按需用 `relayed_at` 读取，避免每轮克隆大数组。
-    pub(crate) fn relay_plan(&self, id: &str) -> AppResult<RelayPlan> {
-        // bulk 明细在锁外载入（见 ensure_bulk），避免读几十万行时占住任务锁。
-        self.ensure_bulk(id)?;
-        let mut map = locks::lock(&self.tasks);
-        self.load_bulk_locked(&mut map, id)?;
-        let task = map
-            .get(id)
-            .ok_or_else(|| AppError::NotFound("Task not found".into()))?;
-        let mut bases = Vec::with_capacity(task.manifest.entries.len());
-        let mut acc = 0usize;
-        for entry in &task.manifest.entries {
-            bases.push(acc);
-            if !entry.directory {
-                acc += entry.size.div_ceil(task.chunk_size) as usize;
-            }
-        }
-        Ok(RelayPlan {
-            digest: task.digest.clone(),
-            use_cache: task.use_cache,
-            cache_files: task.cache_files.clone(),
-            cache_plan_revision: task.cache_plan_revision,
-            entries: task.manifest.entries.clone(),
-            bases,
-            chunk_size: task.chunk_size,
-            targets: task.targets.clone(),
-        })
-    }
-    pub(crate) fn relayed_at(&self, id: &str, file: usize) -> u64 {
-        self.tasks
-            .lock_or_recover()
-            .get(id)
-            .and_then(|t| t.relayed.get(file).copied())
-            .unwrap_or(0)
-    }
+    /// 已持久化的块状态：用于恢复、进度和完成判定。
     pub(crate) fn is_completed(&self, id: &str, index: usize) -> bool {
         self.tasks
             .lock_or_recover()
             .get(id)
             .map(|t| t.completed.contains(&index))
             .unwrap_or(false)
+    }
+    pub(crate) fn verify_hash_of(&self, id: &str) -> AppResult<bool> {
+        locks::lock(&self.tasks)
+            .get(id)
+            .map(|task| task.verify_hash)
+            .ok_or_else(|| AppError::NotFound("Task not found".into()))
+    }
+    pub(crate) fn is_received(&self, id: &str, index: usize) -> bool {
+        self.is_completed(id, index)
+    }
+    pub(crate) fn file_chunks_received(&self, id: &str, file: usize) -> AppResult<bool> {
+        self.ensure_bulk(id)?;
+        self.app.db.with_conn(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM transfer_file_journal WHERE task_id=?1 AND file_index=?2 AND state='received')",
+                rusqlite::params![id, file as i64],
+                |row| row.get(0),
+            )?)
+        })
+    }
+    pub(crate) fn received_file_indices(&self, id: &str) -> AppResult<HashSet<usize>> {
+        self.app.db.with_conn(|db| {
+            let mut stmt = db.prepare_cached(
+                "SELECT file_index FROM transfer_file_journal WHERE task_id=?1 AND state='received'",
+            )?;
+            let rows = stmt.query_map([id], |row| row.get::<_, i64>(0))?;
+            Ok(rows
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(|index| index as usize)
+                .collect())
+        })
+    }
+    pub(crate) fn validate_receive_chunk_order(
+        &self,
+        id: &str,
+        file: usize,
+        _index: usize,
+        offset: u64,
+        length: usize,
+    ) -> AppResult<()> {
+        self.ensure_bulk(id)?;
+        let (valid_file, chunk_size, file_size) = {
+            let tasks = locks::lock(&self.tasks);
+            let task = tasks
+                .get(id)
+                .ok_or_else(|| AppError::NotFound("Task not found".into()))?;
+            let entry = task
+                .manifest
+                .entries
+                .get(file)
+                .ok_or_else(|| AppError::BadRequest("Invalid file index".into()))?;
+            (!entry.directory, task.chunk_size, entry.size)
+        };
+        if !valid_file {
+            return Err(AppError::Conflict(
+                "Cannot receive chunks for a directory".into(),
+            ));
+        }
+        if chunk_size == 0
+            || length == 0
+            || length as u64 > chunk_size
+            || offset % chunk_size != 0
+            || (file_size > 0 && offset >= file_size)
+        {
+            return Err(AppError::BadRequest("Invalid file chunk range".into()));
+        }
+        if file_size > 0 {
+            let expected_length = (file_size - offset).min(chunk_size);
+            if length as u64 != expected_length {
+                return Err(AppError::Conflict(
+                    "Chunk length does not match its file position".into(),
+                ));
+            }
+        }
+        // The receiver learns file sizes only from FileEnd, and file chunks are
+        // sent concurrently. Therefore the sender's global chunk index cannot
+        // be recomputed from this path-only manifest. Persisting the index and
+        // the unique (file, offset) constraint provide the resume/dedup checks.
+        Ok(())
+    }
+    pub(crate) fn file_write_pending(&self, id: &str, file: usize) -> AppResult<bool> {
+        self.ensure_bulk(id)?;
+        {
+            let tasks = locks::lock(&self.tasks);
+            let task = tasks
+                .get(id)
+                .ok_or_else(|| AppError::NotFound("Task not found".into()))?;
+            if file >= task.manifest.entries.len() {
+                return Err(AppError::BadRequest("Invalid file index".into()));
+            }
+        }
+        let runtime = self.runtime_if_exists(id);
+        let Some(runtime) = runtime else {
+            return Ok(false);
+        };
+        let pending = locks::lock(&runtime.write_pending_per_file)
+            .get(&file)
+            .copied()
+            .unwrap_or_default()
+            > 0;
+        Ok(pending)
+    }
+    pub(crate) fn mark_write_pending(&self, id: &str, index: usize, file: usize) -> bool {
+        let runtime = self.runtime(id);
+        if locks::lock(&runtime.write_pending).insert(index) {
+            *locks::lock(&runtime.write_pending_per_file)
+                .entry(file)
+                .or_default() += 1;
+            true
+        } else {
+            false
+        }
+    }
+    pub(crate) fn clear_write_pending(&self, id: &str, index: usize, file: usize) {
+        let Some(runtime) = self.runtime_if_exists(id) else {
+            return;
+        };
+        if locks::lock(&runtime.write_pending).remove(&index) {
+            let mut pending = locks::lock(&runtime.write_pending_per_file);
+            if let Some(count) = pending.get_mut(&file) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    pending.remove(&file);
+                }
+            }
+        }
+    }
+    pub(crate) fn mark_file_end_pending(&self, id: &str, file: usize) {
+        *locks::lock(&self.runtime(id).file_end_pending)
+            .entry(file)
+            .or_default() += 1;
+    }
+    pub(crate) fn clear_file_end_pending(&self, id: &str, file: usize) {
+        let Some(runtime) = self.runtime_if_exists(id) else {
+            return;
+        };
+        let mut pending = locks::lock(&runtime.file_end_pending);
+        if let Some(count) = pending.get_mut(&file) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pending.remove(&file);
+            }
+        }
     }
     pub(crate) fn is_skipped(&self, id: &str, file: usize) -> bool {
         self.tasks
@@ -1390,92 +1381,42 @@ impl TransferService {
             .map(|t| t.skipped_files.contains(&file))
             .unwrap_or(false)
     }
-    /// 该文件持久化的稳定缓存名称（热路径用，O(1)）。`None` 表示旧格式任务。
-    ///
-    /// 缓存名称在清单落库时生成并持久化，因此这里只读内存中的清单条目，
-    /// 不再按当前目录内容猜测文件名。
-    pub(crate) fn cache_name_for(&self, id: &str, file: usize) -> Option<String> {
-        self.tasks
-            .lock_or_recover()
-            .get(id)
-            .and_then(|t| t.manifest.entries.get(file))
-            .map(|entry| entry.cache_name.clone())
-            .filter(|name| !name.is_empty())
-    }
-    /// 为刚收到的一段清单分配并持久化稳定缓存名称（接收端唯一分配入口）。
-    ///
-    /// 序号来自任务内跨页复用的计数器，因此同一基名在多页到达时仍然连续；
-    /// 分配结果随条目一起写入 `task_entries`，重启后直接按清单读取。
-    pub(crate) fn assign_entry_cache_names(
-        &self,
-        id: &str,
-        entries: &mut [FileEntry],
-    ) -> AppResult<()> {
-        let mut map = locks::lock(&self.tasks);
-        let task = map
-            .get_mut(id)
-            .ok_or_else(|| AppError::NotFound("Transfer task not found".into()))?;
-        let node_id = task.peer_id.clone();
-        paths::assign_cache_names(entries, &node_id, &mut task.cache_name_seq);
-        Ok(())
-    }
-    /// 是否开启 Chunk 校验（不加载明细）。
-    pub(crate) fn verify_hash_of(&self, id: &str) -> AppResult<bool> {
-        self.tasks
-            .lock_or_recover()
-            .get(id)
-            .map(|t| t.verify_hash)
-            .ok_or_else(|| AppError::NotFound("Task not found".into()))
-    }
-    /// 该文件的写入计划：`(下一个待写偏移, 文件大小, 是否缓存模式, 是否 MediaStore 直写)`。
-    /// 取「该文件第一个未完成块」的偏移作为续写起点，供直写/缓存缓冲初始化复用。
-    pub(crate) fn file_write_plan(
-        &self,
-        id: &str,
-        file: usize,
-    ) -> AppResult<(u64, u64, bool, bool)> {
+    /// 返回接收文件的续传偏移、大小和平台直接写入标记。
+    pub(crate) fn file_write_plan(&self, id: &str, file: usize) -> AppResult<(u64, u64, bool)> {
         // bulk 明细在锁外载入（见 ensure_bulk），避免读几十万行时占住任务锁。
         self.ensure_bulk(id)?;
-        let mut map = locks::lock(&self.tasks);
-        self.load_bulk_locked(&mut map, id)?;
-        let task = map
-            .get(id)
-            .ok_or_else(|| AppError::NotFound("Task not found".into()))?;
-        let entry = task
-            .manifest
-            .entries
-            .get(file)
-            .ok_or_else(|| AppError::BadRequest("Invalid file index".into()))?;
-        let base = task.manifest.file_base(file);
-        let count = if entry.directory {
-            0
-        } else {
-            entry.size.div_ceil(task.chunk_size) as usize
+        let (size, chunk_size, count, persisted_count, direct_download) = {
+            let mut map = locks::lock(&self.tasks);
+            self.load_bulk_locked(&mut map, id)?;
+            let task = map
+                .get(id)
+                .ok_or_else(|| AppError::NotFound("Task not found".into()))?;
+            let entry = task
+                .manifest
+                .entries
+                .get(file)
+                .ok_or_else(|| AppError::BadRequest("Invalid file index".into()))?;
+            let count = if entry.directory {
+                0
+            } else {
+                entry.size.div_ceil(task.chunk_size) as usize
+            };
+            let base = task.manifest.file_base(file);
+            let persisted_count = task.completed.range(base..base + count).count();
+            #[cfg(target_os = "android")]
+            let direct_download = self.is_android_direct_receive(task);
+            #[cfg(not(target_os = "android"))]
+            let direct_download = false;
+            (
+                entry.size,
+                task.chunk_size,
+                count,
+                persisted_count,
+                direct_download,
+            )
         };
-        let mut next_offset = entry.size;
-        for i in 0..count {
-            if !task.completed.contains(&(base + i)) {
-                next_offset = i as u64 * task.chunk_size;
-                break;
-            }
-        }
-        // 写入与容量准入使用同一份文件计划，避免扫描期间绕过缓存预留。
-        let use_cache = task.cache_files.contains(&file);
-        #[cfg(target_os = "android")]
-        let direct_download = self.is_android_direct_receive(task);
-        #[cfg(not(target_os = "android"))]
-        let direct_download = false;
-        Ok((next_offset, entry.size, use_cache, direct_download))
-    }
-    pub(crate) fn chunk_at(&self, id: &str, index: usize) -> AppResult<Option<Chunk>> {
-        // bulk 明细在锁外载入（见 ensure_bulk），避免读几十万行时占住任务锁。
-        self.ensure_bulk(id)?;
-        let mut map = locks::lock(&self.tasks);
-        self.load_bulk_locked(&mut map, id)?;
-        let task = map
-            .get(id)
-            .ok_or_else(|| AppError::NotFound("Task not found".into()))?;
-        Ok(task.manifest.chunk(index))
+        let next_offset = (persisted_count.min(count) as u64 * chunk_size).min(size);
+        Ok((next_offset, size, direct_download))
     }
     /// 任务的目标暂存目录（只用标量字段，O(1)）。
     pub(crate) fn stage_dir(&self, id: &str) -> AppResult<PathBuf> {
@@ -1496,9 +1437,16 @@ impl TransferService {
         let task = map
             .get(id)
             .ok_or_else(|| AppError::NotFound("Task not found".into()))?;
+        let mut ranges = Vec::<[usize; 2]>::new();
+        for index in task.completed.iter().copied() {
+            match ranges.last_mut() {
+                Some(last) if index <= last[1].saturating_add(1) => last[1] = index,
+                _ => ranges.push([index, index]),
+            }
+        }
         Ok((
             task.status.clone(),
-            crate::network::protocol::CompletedRanges::from_sorted(task.completed.iter().copied()),
+            crate::network::protocol::CompletedRanges::from_ranges(ranges),
             task.state_revision,
         ))
     }
@@ -1532,6 +1480,15 @@ impl TransferService {
         id: &str,
         change: impl FnOnce(&mut TaskRecord),
     ) -> AppResult<TaskRecord> {
+        self.edit_with(id, change, Self::persist)
+    }
+
+    fn edit_with(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut TaskRecord),
+        save: fn(&Self, &TaskRecord) -> AppResult<()>,
+    ) -> AppResult<TaskRecord> {
         // bulk 明细在锁外载入（见 ensure_bulk），避免读几十万行时占住任务锁。
         self.ensure_bulk(id)?;
         let mut map = locks::lock(&self.tasks);
@@ -1543,7 +1500,7 @@ impl TransferService {
             .cloned()
             .ok_or_else(|| AppError::NotFound("Task not found".into()))?;
         change(&mut task);
-        self.persist(&task)?;
+        save(self, &task)?;
         let control_changed = map
             .get(id)
             .is_some_and(|old| old.state_revision != task.state_revision);
@@ -1566,6 +1523,7 @@ impl TransferService {
             "offline" => Some("offline"),
             "cancelling" | "cancelled" => Some("cancelled"),
             "rejected" => Some("rejected"),
+            "accepted" if task.direction == "receive" => Some("accepted"),
             "accepted" | "transferring" | "waiting" | "queued" => Some("resumed"),
             _ => None,
         }
@@ -1596,6 +1554,8 @@ impl TransferService {
             .collect::<Vec<_>>();
         for runtime in runtimes {
             locks::lock(&runtime.write_pending).clear();
+            locks::lock(&runtime.write_pending_per_file).clear();
+            locks::lock(&runtime.file_end_pending).clear();
         }
     }
     pub(crate) fn gate(&self, id: &str) -> Arc<AsyncMutex<()>> {
@@ -1620,8 +1580,24 @@ impl TransferService {
         allow_public: bool,
         preferred_address: Option<String>,
     ) -> AppResult<String> {
-        // 真正的发送马上就会流式扫描同一批目录：结束后台预览扫描，
-        // 避免两条扫描在同一块磁盘上互相抢 I/O（发送进度由任务列表展示）。
+        // Reuse the completed count/size preview so starting a transfer does not
+        // repeat the first disk walk. If it is still running, let that pass finish.
+        let preview_key = paths.join("\n");
+        let preview = loop {
+            let snapshot = {
+                let slot = locks::lock(&PREVIEW_JOB);
+                slot.as_ref()
+                    .filter(|job| job.key == preview_key)
+                    .map(|job| locks::lock(&job.status).clone())
+            };
+            match snapshot {
+                Some(status) if status.scanning => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                other => break other,
+            }
+        };
+        // Avoid the preview thread competing with the actual manifest/data scan.
         TransferService::preview_cancel();
         let mut scanner = tokio::task::spawn_blocking(move || source::SourceScanner::new(paths))
             .await
@@ -1634,6 +1610,36 @@ impl TransferService {
             ));
         }
         let manifest = Manifest::new(root_entries, CHUNK_SIZE, verify_hash);
+        // Establish stable progress totals before opening the transfer session.
+        // This pass reads sizes only; the full manifest (including modified times)
+        // is still assembled incrementally by the sender.
+        let (expected_entries, expected_directories, expected_total_size) =
+            if let Some(preview) = preview {
+                (
+                    preview.file_count + preview.directory_count,
+                    preview.directory_count,
+                    preview.total_size,
+                )
+            } else {
+                let mut entries = manifest.entries.len();
+                let mut directories = manifest
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.directory)
+                    .count();
+                let mut total_size = manifest.total();
+                loop {
+                    let (files, folders, bytes, _) =
+                        scanner.next_count_batch(crate::tuning::PREVIEW_BATCH)?;
+                    if files + folders == 0 {
+                        break;
+                    }
+                    entries += files + folders;
+                    directories += folders;
+                    total_size = total_size.saturating_add(bytes);
+                }
+                (entries, directories, total_size)
+            };
         let wire_id = random_id();
         let id = format!("out-{wire_id}");
         let now = chrono::Utc::now().to_rfc3339();
@@ -1657,7 +1663,6 @@ impl TransferService {
             updated_at: now.clone(),
             created_at: now,
             allow_public,
-            use_cache: false,
             chunk_size: 0,
             verify_hash: false,
             android_media_library: false,
@@ -1669,12 +1674,8 @@ impl TransferService {
             top_level_count,
             completed_count: 0,
             completed_bytes: 0,
-            relayed_total: 0,
-            relay_target_bytes: 0,
             skipped_bytes: 0,
             skipped_paths: vec![],
-            cache_files: BTreeSet::new(),
-            cache_plan_revision: 0,
             resume_requested: false,
             source_issue: None,
             recovery_epoch: 0,
@@ -1692,13 +1693,14 @@ impl TransferService {
             scan_progress_count: 0,
             scan_progress_directories: 0,
             manifest: Manifest::default(),
-            cache_name_seq: std::collections::HashMap::new(),
             completed: BTreeSet::new(),
             targets: vec![],
-            relayed: vec![],
             skipped_files: BTreeSet::new(),
         };
         task.attach_manifest(manifest);
+        task.scan_progress_count = expected_entries;
+        task.scan_progress_directories = expected_directories;
+        task.total_size = expected_total_size;
         task.top_level_fingerprint = source::top_level_fingerprint(&task.sources);
         task.scan_last_seq = task.manifest.entries.len();
         task.scan_last_path = task
@@ -1707,8 +1709,8 @@ impl TransferService {
             .last()
             .map(|entry| entry.path.clone())
             .unwrap_or_default();
-        // 顶层条目已经确定：先把计数与总量落进任务记录，否则在扫描结束前
-        // 界面只能显示"0 个文件"、没有总量、进度条恒为 0。
+        // `expected_total_size` 来自首次扫描，必须保留为稳定的进度分母；
+        // 后续清单扫描完成时再用实际总量校准。
         task.file_count = task.manifest.entries.len();
         task.directory_count = task
             .manifest
@@ -1716,7 +1718,6 @@ impl TransferService {
             .iter()
             .filter(|entry| entry.directory)
             .count();
-        task.total_size = task.manifest.total();
         task.chunk_count = task.manifest.chunk_count();
         self.insert(task)?;
         Ok(id)
@@ -1785,6 +1786,9 @@ impl TransferService {
         let root = tokio::task::spawn_blocking(move || paths::destination_for_use(&folder))
             .await
             .map_err(|error| AppError::Other(error.to_string()))??;
+        if task.manifest.entries.len() != task.file_count {
+            return Err(AppError::Conflict("Receive manifest is incomplete".into()));
+        }
         let targets = paths::plan_targets(&task, &root, &conflict, selected.as_deref())?;
         if targets.iter().all(Option::is_none) {
             return Err(AppError::BadRequest(
@@ -1830,48 +1834,6 @@ impl TransferService {
             .filter(|(_, c)| targets[c.file].is_none())
             .map(|(i, _)| i)
             .collect();
-        // 缓存盘中转：缓存可用且与目标盘不同卷时启用（同卷会加倍 I/O，自动回退直写）。
-        // 同卷判断要查询卷信息，属于同步文件系统调用，同样放到阻塞线程池。
-        self.refresh_cache_root_from_settings();
-        let current_cache_root = self.current_cache_root();
-        let (cache_file_limit, cache_capacity) = match current_cache_root.as_deref() {
-            Some(root) => {
-                let budget = self.cache_budget(root).await?;
-                tracing::info!(
-                    cache = %root.display(),
-                    disk_free_bytes = budget.free,
-                    safety_reserve_bytes = budget.min_free,
-                    total_budget_bytes = budget.total,
-                    receive_budget_bytes = budget.receive,
-                    assemble_budget_bytes = budget.assemble,
-                    "Cache budget calculated from current free disk space"
-                );
-                (budget.max_file_size(), budget.receive.min(budget.assemble))
-            }
-            None => (0, 0),
-        };
-        let cache_files = match current_cache_root.clone() {
-            Some(_) => {
-                let mut selected = BTreeSet::new();
-                let mut planned = 0u64;
-                for (index, entry) in task.manifest.entries.iter().enumerate() {
-                    if entry.directory
-                        || entry.size == 0
-                        || targets.get(index).and_then(Option::as_ref).is_none()
-                    {
-                        continue;
-                    }
-                    let reserve = recovery::reservation_bytes(entry.size);
-                    if cache_candidate_fits(entry.size, planned, cache_file_limit, cache_capacity) {
-                        selected.insert(index);
-                        planned = planned.saturating_add(reserve);
-                    }
-                }
-                selected
-            }
-            None => BTreeSet::new(),
-        };
-        let use_cache = !cache_files.is_empty();
         #[cfg(target_os = "android")]
         let media_direct = matches!(
             (
@@ -1899,7 +1861,10 @@ impl TransferService {
         };
         #[cfg(not(target_os = "android"))]
         let receive_directories = BTreeSet::new();
-        self.edit(id, |t| {
+        self.edit_with(id, |t| {
+            t.skipped_files.extend(targets.iter().enumerate().filter_map(|(i, target)| {
+                target.is_none().then_some(i)
+            }));
             t.targets = targets;
             t.destination = Some(root.to_string_lossy().into_owned());
             t.conflict = conflict;
@@ -1914,28 +1879,10 @@ impl TransferService {
                 .filter(|c| !t.skipped_files.contains(&c.file))
                 .map(|c| c.length as u64)
                 .sum();
-            t.cache_files = cache_files.clone();
-            t.cache_plan_revision = t.cache_plan_revision.wrapping_add(1);
-            t.relay_target_bytes = t
-                .manifest
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(i, e)| {
-                    t.cache_files.contains(i)
-                        && !e.directory
-                        && e.size > 0
-                        && t.targets.get(*i).is_some_and(Option::is_some)
-                })
-                .map(|(_, e)| e.size)
-                .sum();
             t.status = "accepted".into();
             t.state_revision = t.state_revision.wrapping_add(1);
-            t.use_cache = use_cache;
             t.android_media_library = android_media_library;
             t.receive_directories = receive_directories.clone();
-            t.relayed = vec![0; t.manifest.entries.len()];
-            t.relayed_total = 0;
             #[cfg(target_os = "android")]
             t.event(if !t.scan_complete {
                 "Scanning the manifest".to_string()
@@ -1947,20 +1894,9 @@ impl TransferService {
                 "The receiver confirmed the save location and conflict policy (using app storage)".to_string()
             });
             #[cfg(not(target_os = "android"))]
-            t.event(if !t.scan_complete && current_cache_root.is_some() {
-                "Scanning the manifest".to_string()
-            } else if use_cache {
-                format!("The receiver confirmed the save location and conflict policy (cache relay enabled for {} files at {})", cache_files.len(), current_cache_root.as_ref().map(|p| p.display().to_string()).unwrap_or_default())
-            } else {
-                "The receiver confirmed the save location and conflict policy (cache relay unavailable or unnecessary; writing directly to destination)".to_string()
-            });
+            t.event("The receiver confirmed the save location and conflict policy (writing directly to destination)");
             t.event("Acceptance confirmed. Receiving started");
-        })?;
-        if let Some(cache_root) = current_cache_root {
-            locks::lock(&self.task_cache_roots).insert(id.to_string(), cache_root);
-        }
-        // 把目标路径与完成集合（含未选中文件的块）整体落明细表（一次性）。
-        self.save_decision(id)?;
+        }, Self::persist_decision)?;
         Ok(())
     }
     pub async fn action(&self, id: &str, action: &str) -> AppResult<()> {
@@ -2069,6 +2005,7 @@ impl TransferService {
         if ![
             "paused",
             "resumed",
+            "accepted",
             "cancelled",
             "rejected",
             "offline",
@@ -2126,6 +2063,13 @@ impl TransferService {
             (_, "paused") => "remote_paused",
             ("receive", "resumed") if task.destination.is_some() => "accepted",
             ("receive", "resumed") => "waiting",
+            ("send", "accepted")
+                if self.is_active(&id)
+                    && self.runtime(&id).state_sessions.load(Ordering::SeqCst) > 0 =>
+            {
+                "transferring"
+            }
+            ("send", "accepted") => "queued",
             ("send", "resumed")
                 if self.is_active(&id)
                     && self.runtime(&id).state_sessions.load(Ordering::SeqCst) > 0 =>
@@ -2140,17 +2084,18 @@ impl TransferService {
                 return;
             }
             t.remote_state_revision = revision;
-            if status == "resumed" {
+            if status == "resumed" || status == "accepted" {
                 if let Some(issue) = t.source_issue.as_mut() {
                     issue.accepted = true;
                 }
             }
             t.status = next.into();
-            if t.source_issue.is_none() || status == "resumed" {
+            if t.source_issue.is_none() || status == "resumed" || status == "accepted" {
                 t.error = None;
             }
             t.resume_requested = t.direction == "send" && status == "resumed";
             t.event(match status {
+                "accepted" => "The receiver accepted the transfer".to_string(),
                 "cancelled" => "The receiver cancelled the task".to_string(),
                 "rejected" => "The receiver declined the task".to_string(),
                 _ => format!("Synchronized peer task status: {status}"),
@@ -2187,8 +2132,7 @@ impl TransferService {
         // 等所有正在落盘/转写/提交的操作退出。不能先清空 write_pending：
         // 队列中的写入仍可能正在执行，过早清空会造成删除与写入竞态。
         loop {
-            if !runtime.relay_active.load(Ordering::SeqCst)
-                && !runtime.committing.load(Ordering::SeqCst)
+            if !runtime.committing.load(Ordering::SeqCst)
                 && locks::lock(&runtime.write_pending).is_empty()
             {
                 break;
@@ -2215,27 +2159,6 @@ impl TransferService {
                     Err(error) => {
                         tracing::warn!(task = %id, %error, "Failed to start the download cleanup worker during cancellation; will retry")
                     }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
-        }
-        // 删缓存目录。
-        if let Some(cache_root) = self.cache_root_for_task(&id) {
-            let dirs = paths::cache_task_dirs(&cache_root, &task);
-            loop {
-                let mut retry = false;
-                for dir in &dirs {
-                    match tokio::fs::remove_dir_all(dir).await {
-                        Ok(()) => {}
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(err) => {
-                            tracing::warn!(task = %id, dir = %dir.display(), "Waiting for cache files to be released before retrying cancellation: {err}");
-                            retry = true;
-                        }
-                    }
-                }
-                if !retry {
-                    break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
@@ -2279,7 +2202,6 @@ impl TransferService {
             }
         }
         // 任务已终态：整体释放运行期资源（门锁、句柄、标志）。
-        let _ = self.release_cache_reservations(&id);
         self.release_runtime(&id);
     }
     /// 释放某任务在 `receive_files` 中登记的目标盘句柄。
@@ -2301,7 +2223,7 @@ impl TransferService {
         file: usize,
         roots: &[model::SourceRoot],
         entry: &model::FileEntry,
-    ) -> AppResult<Arc<AsyncMutex<tokio::fs::File>>> {
+    ) -> AppResult<Arc<AsyncMutex<source::SourceReadHandle>>> {
         let runtime = self.runtime(task_id);
         if let Some(handle) = locks::lock(&runtime.send_files).get(&file).cloned() {
             return Ok(handle);
@@ -2314,12 +2236,15 @@ impl TransferService {
             {
                 use std::os::windows::fs::OpenOptionsExt;
                 options.share_mode(1); // FILE_SHARE_READ: deny write/delete while this handle lives.
+                options.custom_flags(0x0800_0000); // FILE_FLAG_SEQUENTIAL_SCAN
             }
             options.open(path)
         })
         .await
         .map_err(|e| AppError::Other(e.to_string()))??;
-        let opened = Arc::new(AsyncMutex::new(tokio::fs::File::from_std(opened_file)));
+        let opened = Arc::new(AsyncMutex::new(source::SourceReadHandle::new(
+            tokio::fs::File::from_std(opened_file),
+        )));
         let mut map = locks::lock(&runtime.send_files);
         if map.len() >= SEND_HANDLES_LIMIT {
             map.clear();
@@ -2347,8 +2272,14 @@ impl TransferService {
             locks::lock(&runtime.send_files).clear();
         }
     }
-    /// 发送端读取一个分块：优先复用缓存句柄（顺序读），失败则退回单次 open。
-    pub(crate) async fn read_chunk_cached(
+    pub(crate) fn release_receive_file(&self, id: &str, file: usize) {
+        if let Some(runtime) = self.runtime_if_exists(id) {
+            locks::lock(&runtime.receive_files).remove(&file);
+        }
+    }
+    /// 发送端读取一个分块，复用打开的文件句柄保持顺序预读。
+    #[cfg(test)]
+    pub(crate) async fn read_chunk(
         &self,
         task: &TaskRecord,
         chunk: model::Chunk,
@@ -2438,47 +2369,6 @@ impl TransferService {
             save_to_gallery: task.android_media_library,
         })
     }
-    pub(crate) fn current_cache_root(&self) -> Option<PathBuf> {
-        locks::lock(&self.cache_root).clone()
-    }
-    pub(crate) fn cache_root_for_task(&self, id: &str) -> Option<PathBuf> {
-        locks::lock(&self.task_cache_roots)
-            .get(id)
-            .cloned()
-            .or_else(|| self.current_cache_root())
-    }
-    pub(crate) fn update_cache_root(&self, new_root: Option<PathBuf>) {
-        let old_root = self.current_cache_root();
-        if old_root != new_root {
-            let active_cached: Vec<String> = locks::lock(&self.tasks)
-                .values()
-                .filter(|task| {
-                    task.direction == "receive"
-                        && task.use_cache
-                        && ![
-                            "completed",
-                            "cancelled",
-                            "rejected",
-                            "partial_completed",
-                            "incompatible",
-                        ]
-                        .contains(&task.status.as_str())
-                })
-                .map(|task| task.id.clone())
-                .collect();
-            if let Some(old_root) = old_root {
-                let mut roots = locks::lock(&self.task_cache_roots);
-                for id in active_cached {
-                    roots.entry(id).or_insert_with(|| old_root.clone());
-                }
-            }
-            // 已有任务保留原缓存目录；后续接收任务使用最新解析的目录。
-            *locks::lock(&self.cache_root) = new_root;
-        }
-    }
-    pub(crate) fn refresh_cache_root_from_settings(&self) {
-        self.update_cache_root(relay::resolve_cache_root(&self.app));
-    }
     pub fn is_active(&self, id: &str) -> bool {
         self.runtime_if_exists(id)
             .is_some_and(|runtime| runtime.active.load(Ordering::SeqCst))
@@ -2528,7 +2418,7 @@ impl TransferService {
         // 数据库/提交等真正的阻塞任务；这里也让它不依赖 Tokio 运行时上下文。
         std::thread::Builder::new()
             .name("nodesend-preview-scan".into())
-            .spawn(move || preview_scan(scanner, worker_status, worker_cancel, CHUNK_SIZE))
+            .spawn(move || preview_scan(scanner, worker_status, worker_cancel))
             .map_err(|error| {
                 AppError::Other(format!("Failed to start preview scanning thread: {error}"))
             })?;
@@ -2594,45 +2484,40 @@ fn preview_scan(
     mut scanner: source::SourceScanner,
     status: Arc<Mutex<PreviewStatus>>,
     cancel: tokio_util::sync::CancellationToken,
-    chunk_size: u64,
 ) {
-    let (mut files, mut directories, mut total, mut chunks) = (0usize, 0usize, 0u64, 0usize);
+    let (mut files, mut directories, mut total_size, mut chunk_count) =
+        (0usize, 0usize, 0u64, 0usize);
     loop {
         if cancel.is_cancelled() {
             return;
         }
-        let batch = match scanner.next_batch(crate::tuning::PREVIEW_BATCH) {
+        let batch = match scanner.next_count_batch(crate::tuning::PREVIEW_BATCH) {
             Ok(batch) => batch,
             Err(error) => {
                 tracing::warn!("Preview scan was interrupted: {error}");
                 break;
             }
         };
-        if batch.is_empty() {
+        if batch == (0, 0, 0, 0) {
             break;
         }
-        for entry in &batch {
-            if entry.directory {
-                directories += 1;
-            } else {
-                files += 1;
-                total = total.saturating_add(entry.size);
-                chunks += entry.size.div_ceil(chunk_size) as usize;
-            }
-        }
+        files += batch.0;
+        directories += batch.1;
+        total_size = total_size.saturating_add(batch.2);
+        chunk_count += batch.3;
         let mut snapshot = locks::lock(&status);
         snapshot.file_count = files;
         snapshot.directory_count = directories;
-        snapshot.total_size = total;
-        snapshot.chunk_count = chunks;
+        snapshot.total_size = total_size;
+        snapshot.chunk_count = chunk_count;
         snapshot.exceeded = files + directories > crate::tuning::PREVIEW_SCAN_LIMIT;
     }
     let mut snapshot = locks::lock(&status);
     snapshot.scanning = false;
     snapshot.file_count = files;
     snapshot.directory_count = directories;
-    snapshot.total_size = total;
-    snapshot.chunk_count = chunks;
+    snapshot.total_size = total_size;
+    snapshot.chunk_count = chunk_count;
     snapshot.exceeded = files + directories > crate::tuning::PREVIEW_SCAN_LIMIT;
 }
 #[cfg(test)]
@@ -2685,30 +2570,5 @@ mod preview_tests {
         assert!(!last.exceeded);
         TransferService::preview_cancel();
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn cache_budget_never_exceeds_a_small_volume_or_its_free_space() {
-        let small_volume = 8 * 1024 * 1024 * 1024;
-        assert_eq!(
-            effective_cache_total(100 * small_volume, small_volume, 0),
-            small_volume
-        );
-        assert_eq!(
-            effective_cache_total(3 * 1024 * 1024 * 1024, small_volume, 1024 * 1024 * 1024),
-            2 * 1024 * 1024 * 1024
-        );
-    }
-
-    #[test]
-    fn cache_plan_reserves_only_half_and_caps_aggregate_file_sizes() {
-        let capacity = 4 * 1024 * 1024 * 1024 - 1;
-        let file_size = 2 * 1024 * 1024 * 1024 - 4096;
-        assert!(cache_candidate_fits(file_size, 0, file_size, capacity));
-        let planned = recovery::reservation_bytes(file_size);
-        assert!(!cache_candidate_fits(
-            file_size, planned, file_size, capacity
-        ));
-        assert!(!cache_candidate_fits(file_size + 1, 0, file_size, capacity));
     }
 }

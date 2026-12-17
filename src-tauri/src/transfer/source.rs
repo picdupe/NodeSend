@@ -10,6 +10,22 @@ use std::{
     time::{Instant, UNIX_EPOCH},
 };
 
+/// Reused sender handle with its logical read cursor. Sequential chunks can
+/// continue without issuing a filesystem seek for every chunk.
+pub(crate) struct SourceReadHandle {
+    pub(crate) file: tokio::fs::File,
+    position: Option<u64>,
+}
+
+impl SourceReadHandle {
+    pub(crate) fn new(file: tokio::fs::File) -> Self {
+        Self {
+            file,
+            position: Some(0),
+        }
+    }
+}
+
 pub fn modified(meta: &std::fs::Metadata) -> u64 {
     meta.modified()
         .ok()
@@ -22,7 +38,7 @@ pub fn modified(meta: &std::fs::Metadata) -> u64 {
 pub struct SourceScanner {
     roots: Vec<SourceRoot>,
     next_root: usize,
-    stack: Vec<(PathBuf, String, usize, bool)>,
+    stack: Vec<(PathBuf, String, usize, bool, Option<bool>)>,
     roots_expanded: bool,
     cutoff_ms: u64,
 }
@@ -122,6 +138,110 @@ impl SourceScanner {
         Ok(batch)
     }
 
+    /// 统计文件数、目录数和总大小；不读取修改时间或构建发送清单。
+    pub fn next_count_batch(&mut self, limit: usize) -> AppResult<(usize, usize, u64, usize)> {
+        if limit == 0 || limit > 5000 {
+            return Err(AppError::BadRequest(
+                "Manifest batch size must be between 1 and 5000".into(),
+            ));
+        }
+        let (mut files, mut directories, mut total_size, mut chunk_count) =
+            (0usize, 0usize, 0u64, 0usize);
+        while files + directories < limit {
+            let Some((relative, is_directory, cached_size)) = self.next_count_entry()? else {
+                break;
+            };
+            if is_directory {
+                directories += 1;
+            } else {
+                files += 1;
+                let size = if let Some(size) = cached_size {
+                    size
+                } else {
+                    let path = source_path_from_roots(&self.roots, &relative)?;
+                    let meta = std::fs::symlink_metadata(path)?;
+                    paths::ensure_plain_meta(&meta)?;
+                    if !meta.is_file() {
+                        return Err(AppError::Conflict(format!(
+                            "Source file changed type during the count scan: {relative}"
+                        )));
+                    }
+                    meta.len()
+                };
+                total_size = total_size.saturating_add(size);
+                chunk_count += size.div_ceil(CHUNK_SIZE) as usize;
+            }
+        }
+        Ok((files, directories, total_size, chunk_count))
+    }
+
+    /// Advance the deterministic tree walk using directory-entry types only.
+    fn next_count_entry(&mut self) -> AppResult<Option<(String, bool, Option<u64>)>> {
+        if self.next_root < self.roots.len() {
+            let root = &self.roots[self.next_root];
+            self.next_root += 1;
+            return Ok(Some((
+                root.name.clone(),
+                root.directory,
+                (!root.directory).then_some(root.size),
+            )));
+        }
+
+        if !self.roots_expanded {
+            for root in self.roots.iter().rev() {
+                if root.directory {
+                    self.stack
+                        .push((PathBuf::from(&root.path), root.name.clone(), 0, false, None));
+                }
+            }
+            self.roots_expanded = true;
+        }
+
+        while let Some((path, relative, depth, emit, is_directory)) = self.stack.pop() {
+            if depth > 64 {
+                return Err(AppError::BadRequest(
+                    "Directory nesting exceeds the limit".into(),
+                ));
+            }
+            if !emit {
+                let mut children = std::fs::read_dir(&path)?.collect::<Result<Vec<_>, _>>()?;
+                children.sort_unstable_by_key(|entry| entry.file_name());
+                for child in children.into_iter().rev() {
+                    let name = child
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| AppError::BadRequest("Filename is not valid UTF-8".into()))?;
+                    let file_type = child.file_type()?;
+                    if file_type.is_symlink() || (!file_type.is_file() && !file_type.is_dir()) {
+                        return Err(AppError::BadRequest(
+                            "Only regular files and directories are supported".into(),
+                        ));
+                    }
+                    self.stack.push((
+                        child.path(),
+                        format!("{relative}/{name}"),
+                        depth + 1,
+                        true,
+                        Some(file_type.is_dir()),
+                    ));
+                }
+                continue;
+            }
+
+            let name = relative.rsplit('/').next().unwrap_or("");
+            paths::validate_component(name)?;
+            let is_directory = is_directory.ok_or_else(|| {
+                AppError::Other("Directory scan entry is missing its cached type".into())
+            })?;
+            if is_directory {
+                self.stack
+                    .push((path, relative.clone(), depth, false, None));
+            }
+            return Ok(Some((relative, is_directory, None)));
+        }
+        Ok(None)
+    }
+
     pub fn next_entry(&mut self) -> AppResult<Option<FileEntry>> {
         if self.next_root < self.roots.len() {
             let root = &self.roots[self.next_root];
@@ -139,13 +259,13 @@ impl SourceScanner {
             for root in self.roots.iter().rev() {
                 if root.directory {
                     self.stack
-                        .push((PathBuf::from(&root.path), root.name.clone(), 0, false));
+                        .push((PathBuf::from(&root.path), root.name.clone(), 0, false, None));
                 }
             }
             self.roots_expanded = true;
         }
 
-        while let Some((path, relative, depth, emit)) = self.stack.pop() {
+        while let Some((path, relative, depth, emit, _is_directory)) = self.stack.pop() {
             if depth > 64 {
                 return Err(AppError::BadRequest(
                     "Directory nesting exceeds the limit".into(),
@@ -159,8 +279,13 @@ impl SourceScanner {
                         .file_name()
                         .into_string()
                         .map_err(|_| AppError::BadRequest("Filename is not valid UTF-8".into()))?;
-                    self.stack
-                        .push((child.path(), format!("{relative}/{name}"), depth + 1, true));
+                    self.stack.push((
+                        child.path(),
+                        format!("{relative}/{name}"),
+                        depth + 1,
+                        true,
+                        None,
+                    ));
                 }
                 continue;
             }
@@ -179,7 +304,7 @@ impl SourceScanner {
             }
             if meta.is_dir() {
                 self.stack
-                    .push((path.clone(), relative.clone(), depth, false));
+                    .push((path.clone(), relative.clone(), depth, false, None));
             }
             return Ok(Some(FileEntry {
                 path: relative,
@@ -284,13 +409,11 @@ pub fn source_path_from_roots(
     }
     Ok(path)
 }
-/// 读取一个分块。`cached` 为发送端缓存的读句柄（同一文件的连续分块复用同一
+/// 读取一个分块。`reused` 为发送端复用的读句柄（同一文件的连续分块复用同一
 /// 句柄）：机械盘上每次 open/seek 都会打断顺序预读，复用句柄是持续吞吐的前提。
-///
-/// 无论是否复用句柄，都会用 `metadata(path)` 重新核对"当前磁盘上的文件"是否
-/// 仍与清单一致——缓存句柄察觉不到文件被替换（Windows 上旧文件对象仍可读）。
-pub async fn read_entry_chunk_with(
-    cached: Option<&Arc<tokio::sync::Mutex<tokio::fs::File>>>,
+/// 文件元数据只在清单扫描时读取；传输阶段不再逐文件重复查询或核对。
+pub(crate) async fn read_entry_chunk_with(
+    reused: Option<&Arc<tokio::sync::Mutex<SourceReadHandle>>>,
     roots: &[super::model::SourceRoot],
     entry: &FileEntry,
     offset: u64,
@@ -298,16 +421,6 @@ pub async fn read_entry_chunk_with(
 ) -> AppResult<Vec<u8>> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let path = source_path_from_roots(roots, &entry.path)?;
-    if offset == 0 {
-        let meta = tokio::fs::symlink_metadata(&path).await?;
-        paths::ensure_plain_meta(&meta)?;
-        if meta.len() != entry.size || modified(&meta) != entry.modified_ms {
-            return Err(AppError::Conflict(format!(
-                "Source file changed: {}",
-                entry.path
-            )));
-        }
-    }
     let mut data = vec![0; length];
     let short_read = |error: std::io::Error| -> AppResult<Vec<u8>> {
         if error.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -319,29 +432,28 @@ pub async fn read_entry_chunk_with(
             Err(error.into())
         }
     };
-    match cached {
+    match reused {
         Some(handle) => {
-            let mut file = handle.lock().await;
-            file.seek(std::io::SeekFrom::Start(offset)).await?;
-            if let Err(error) = file.read_exact(&mut data).await {
+            let mut handle = handle.lock().await;
+            if handle.position != Some(offset) {
+                handle.position = None;
+                handle.file.seek(std::io::SeekFrom::Start(offset)).await?;
+                handle.position = Some(offset);
+            }
+            if let Err(error) = handle.file.read_exact(&mut data).await {
+                handle.position = None;
                 return short_read(error);
             }
+            handle.position = Some(offset.saturating_add(length as u64));
         }
         None => {
             let mut file = tokio::fs::File::open(&path).await?;
-            file.seek(std::io::SeekFrom::Start(offset)).await?;
+            if offset != 0 {
+                file.seek(std::io::SeekFrom::Start(offset)).await?;
+            }
             if let Err(error) = file.read_exact(&mut data).await {
                 return short_read(error);
             }
-        }
-    }
-    if offset + length as u64 == entry.size {
-        let meta = tokio::fs::metadata(&path).await?;
-        if meta.len() != entry.size || modified(&meta) != entry.modified_ms {
-            return Err(AppError::Conflict(format!(
-                "Source file changed while being read: {}",
-                entry.path
-            )));
         }
     }
     Ok(data)

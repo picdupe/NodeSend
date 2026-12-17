@@ -24,8 +24,12 @@ impl Db {
     /// 打开（必要时创建）数据库并执行全部迁移。
     pub fn open(paths: &AppPaths) -> AppResult<Arc<Self>> {
         let conn = Connection::open(&paths.db_file)?;
-        // WAL 提高并发读写稳定性；强制外键约束。
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        // WAL 提高并发读写稳定性；NORMAL 避免每个传输块都同步刷新 WAL，
+        // 这条路径每个块都要提交续传状态，逐块 fsync 会串行拖慢接收 ACK。
+        // SQLite 仍保证数据库一致性；系统掉电时最近的事务可能需要重传。
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+        )?;
 
         let db = Arc::new(Self {
             conn: Mutex::new(conn),

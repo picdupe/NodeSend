@@ -75,9 +75,11 @@ fn cli_text_args(key: &str, args: &[(&str, &str)]) -> String {
     value
 }
 pub(crate) async fn build_backend() -> Result<Arc<crate::service_rpc::Backend>, String> {
-    let data = dirs::data_dir()
-        .ok_or_else(|| cli_text("dataDirectoryUnavailable"))?
-        .join("NodeSend");
+    let data = dirs::data_dir().ok_or_else(|| cli_text("dataDirectoryUnavailable"))?;
+    #[cfg(windows)]
+    let data = crate::config::app_data_dir(data).map_err(|e| e.to_string())?;
+    #[cfg(not(windows))]
+    let data = data.join("NodeSend");
     let app = AppService::init(AppPaths::new(data)).map_err(|e| e.to_string())?;
     let network = NetworkManager::start(app.clone())
         .await
@@ -196,9 +198,9 @@ struct Commands {
 #[cfg(windows)]
 fn pipe_name() -> io::Result<String> {
     use sha2::{Digest, Sha256};
-    let path = dirs::data_dir()
-        .ok_or_else(|| io::Error::other("Application data directory is unavailable"))?
-        .join("NodeSend");
+    let root = dirs::data_dir()
+        .ok_or_else(|| io::Error::other("Application data directory is unavailable"))?;
+    let path = crate::config::app_data_dir(root)?;
     let digest = Sha256::digest(path.to_string_lossy().to_lowercase().as_bytes());
     Ok(format!(r"\\.\pipe\NodeSend.Control.{:x}", digest))
 }
@@ -379,6 +381,7 @@ impl Commands {
             }
             "send" => {
                 let address = arg(0)?;
+                let preferred_address = address.clone();
                 let path = arg(1)?;
                 let verify = !request.args.iter().skip(2).any(|v| v == "--no-hash");
                 let peer = self
@@ -388,7 +391,13 @@ impl Commands {
                     .map_err(|e| e.to_string())?;
                 let id = self
                     .network
-                    .send(peer.node_id, vec![path], verify, false, None)
+                    .send(
+                        peer.node_id,
+                        vec![path],
+                        verify,
+                        false,
+                        Some(preferred_address),
+                    )
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok(json!({"task_id": id}))
@@ -1390,7 +1399,14 @@ fn format_speed(bytes_per_second: f64) -> String {
     if !bytes_per_second.is_finite() || bytes_per_second <= 0.0 {
         return "0 B/s".into();
     }
-    format!("{}/s", format_bytes(bytes_per_second as u64))
+    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes_per_second;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < units.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}/s", units[unit])
 }
 
 fn format_duration(seconds: f64) -> String {

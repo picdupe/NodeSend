@@ -9,7 +9,7 @@ function Get-IconHash([string]$Path) {
 }
 # Avoid touching every Android resource and invalidating Gradle on each build.
 $stamp = Join-Path $projectRoot 'src-tauri/icons/.build-fingerprint.json'
-$inputs = @('scripts/icons.ps1', 'package-lock.json', 'src-tauri/icons/logo.svg', 'src-tauri/icons/mobile-logo.svg')
+$inputs = @('ci/icons.ps1', 'package-lock.json', 'src-tauri/icons/logo.svg', 'src-tauri/icons/mobile-logo.svg')
 $fingerprint = ($inputs | ForEach-Object { Get-IconHash (Join-Path $projectRoot $_) }) -join ':'
 if (-not $Force -and (Test-Path -LiteralPath $stamp)) {
     try {

@@ -1,4 +1,4 @@
-use super::super::{model::incoming_id, paths, relay, TransferService};
+use super::super::{model::incoming_id, paths, TransferService};
 use crate::{
     error::{AppError, AppResult},
     network::protocol::{Request, Response},
@@ -14,31 +14,9 @@ impl TransferService {
         transport: &str,
     ) -> AppResult<Response> {
         match request {
-            Request::PrepareFile { id, file } => {
+            Request::FileEnd { id, file } => {
                 let id = incoming_id(peer, &id);
-                let repair_required = self.admit_cached_file(&id, file).await?
-                    || self.runtime_if_exists(&id).is_some_and(|runtime| {
-                        crate::locks::lock(&runtime.cache_fallback_pending).contains(&file)
-                    });
-                if repair_required {
-                    let _writer = self.destination_writer.lock().await;
-                    let status = self.status_of(&id)?;
-                    if status == "completed" {
-                        return Ok(Response::Ack);
-                    }
-                    if !super::super::recovery::processing(&status) || status == "finishing" {
-                        return self.remote_state(&id);
-                    }
-                    return Ok(Response::Repair { files: vec![file] });
-                }
-                let status = self.status_of(&id)?;
-                if status == "completed" {
-                    return Ok(Response::Ack);
-                }
-                if !["accepted", "transferring"].contains(&status.as_str()) {
-                    return self.remote_state(&id);
-                }
-                Ok(Response::Ack)
+                self.receive_file_end(&id, file).await
             }
             Request::RecoveryProbe { id, epoch } => {
                 let id = incoming_id(peer, &id);
@@ -52,9 +30,10 @@ impl TransferService {
             }
             Request::RecoveryAck { id, epoch, repair } => {
                 let id = incoming_id(peer, &id);
-                let _writer = self.destination_writer.lock().await;
                 let gate = self.gate(&id);
                 let _guard = gate.lock().await;
+                self.await_writes(&id).await?;
+                let _writer = self.destination_writer.write().await;
                 let task = self.record(&id)?;
                 if task.recovery_epoch != epoch {
                     return Err(AppError::Conflict(
@@ -84,25 +63,17 @@ impl TransferService {
                 self.set_source_issue(&id, file, &kind)?;
                 Ok(Response::Ack)
             }
-            Request::ReplaceFile { id, file, entry } => {
-                let id = incoming_id(peer, &id);
-                self.await_writes(&id).await?;
-                let _writer = self.destination_writer.lock().await;
-                let gate = self.gate(&id);
-                let _guard = gate.lock().await;
-                self.replace_file_entry(&id, file, entry)?;
-                Ok(Response::Ack)
-            }
             Request::SkipFile { id, file } => {
                 let id = incoming_id(peer, &id);
                 let gate = self.gate(&id);
                 let _lock = gate.lock().await;
+                self.await_writes(&id).await?;
+                let _writer = self.destination_writer.write().await;
                 let task = self.record(&id)?;
                 if !["accepted", "transferring", "paused"].contains(&task.status.as_str()) {
                     return self.remote_state(&id);
                 }
-                let entry = task
-                    .manifest
+                task.manifest
                     .entries
                     .get(file)
                     .filter(|e| !e.directory)
@@ -113,19 +84,6 @@ impl TransferService {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
-                }
-                if task.use_cache {
-                    if let Some(cache_root) = self.cache_root_for_task(&id) {
-                        for segment in 0..entry.size.div_ceil(relay::SEG_BYTES) {
-                            let _ = tokio::fs::remove_file(paths::cache_segment(
-                                &cache_root,
-                                &task,
-                                file,
-                                segment,
-                            ))
-                            .await;
-                        }
-                    }
                 }
                 self.mark_skipped(&id, file)?;
                 if let Some(runtime) = self.runtime_if_exists(&id) {

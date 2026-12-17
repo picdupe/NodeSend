@@ -307,7 +307,10 @@ pub(crate) async fn create_share_service(
         ));
     }
     if input.access_mode == AccessMode::Token
-        && !matches!(input.protocol, ShareProtocol::Nodesend | ShareProtocol::Http)
+        && !matches!(
+            input.protocol,
+            ShareProtocol::Nodesend | ShareProtocol::Http
+        )
     {
         return Err(crate::error::AppError::BadRequest(
             "Token access is supported only for NodeSend and HTTP shares.".into(),
@@ -417,7 +420,10 @@ pub(crate) async fn update_share_service(
         ));
     }
     if input.access_mode == Some(AccessMode::Token)
-        && !matches!(previous.protocol, ShareProtocol::Nodesend | ShareProtocol::Http)
+        && !matches!(
+            previous.protocol,
+            ShareProtocol::Nodesend | ShareProtocol::Http
+        )
     {
         return Err(crate::error::AppError::BadRequest(
             "Token access is supported only for NodeSend and HTTP shares.".into(),

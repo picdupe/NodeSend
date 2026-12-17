@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 use tauri::{AppHandle, Runtime};
-use windows::core::w;
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
@@ -10,7 +10,25 @@ use windows::Win32::System::Threading::{
 static MUTEX: OnceLock<usize> = OnceLock::new();
 static GUI_MUTEX: OnceLock<usize> = OnceLock::new();
 static CLI_MUTEX: OnceLock<usize> = OnceLock::new();
-const EVENT_NAME: windows::core::PCWSTR = w!("Global\\NodeSend.Activate");
+
+fn named_object_name(name: &str) -> Vec<u16> {
+    let name = if let Some(data_dir) = std::env::var_os("NODESEND_DEV_DATA_DIR") {
+        use sha2::{Digest, Sha256};
+
+        let normalized = std::path::PathBuf::from(data_dir)
+            .to_string_lossy()
+            .to_lowercase();
+        let digest = Sha256::digest(normalized.as_bytes());
+        format!("Global\\NodeSend.{name}.{digest:x}")
+    } else {
+        format!("Global\\NodeSend.{name}")
+    };
+    name.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn activation_event_name() -> Vec<u16> {
+    named_object_name("Activate")
+}
 
 pub fn acquire() -> bool {
     acquire_inner(true)
@@ -22,7 +40,8 @@ pub fn acquire_without_activation() -> bool {
 
 pub fn acquire_cli() -> bool {
     unsafe {
-        let Ok(handle) = CreateMutexW(None, false, w!("Global\\NodeSend.CliEntry")) else {
+        let name = named_object_name("CliEntry");
+        let Ok(handle) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) else {
             return false;
         };
         if windows::Win32::Foundation::GetLastError().0 == 183 {
@@ -36,12 +55,14 @@ pub fn acquire_cli() -> bool {
 
 pub fn acquire_gui() -> bool {
     unsafe {
-        let Ok(handle) = CreateMutexW(None, false, w!("Global\\NodeSend.GuiInstance")) else {
+        let name = named_object_name("GuiInstance");
+        let Ok(handle) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) else {
             return false;
         };
         if windows::Win32::Foundation::GetLastError().0 == 183 {
             let _ = CloseHandle(handle);
-            if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, EVENT_NAME) {
+            let event_name = activation_event_name();
+            if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event_name.as_ptr())) {
                 let _ = SetEvent(event);
                 let _ = CloseHandle(event);
             }
@@ -54,13 +75,17 @@ pub fn acquire_gui() -> bool {
 
 fn acquire_inner(activate: bool) -> bool {
     unsafe {
-        let Ok(handle) = CreateMutexW(None, false, w!("Global\\NodeSend.SingleInstance")) else {
+        let name = named_object_name("SingleInstance");
+        let Ok(handle) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) else {
             return true;
         };
         if windows::Win32::Foundation::GetLastError().0 == 183 {
             let _ = CloseHandle(handle);
             if activate {
-                if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, EVENT_NAME) {
+                let event_name = activation_event_name();
+                if let Ok(event) =
+                    OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event_name.as_ptr()))
+                {
                     let _ = SetEvent(event);
                     let _ = CloseHandle(event);
                 }
@@ -74,7 +99,8 @@ fn acquire_inner(activate: bool) -> bool {
 
 pub fn start_listener<R: Runtime>(app: AppHandle<R>) {
     std::thread::spawn(move || unsafe {
-        let Ok(event) = CreateEventW(None, false, false, EVENT_NAME) else {
+        let event_name = activation_event_name();
+        let Ok(event) = CreateEventW(None, false, false, PCWSTR(event_name.as_ptr())) else {
             return;
         };
         loop {

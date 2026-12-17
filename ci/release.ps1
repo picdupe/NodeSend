@@ -9,7 +9,7 @@ $releaseCommitFiles = @(
     'src-tauri/tauri.conf.json',
     'src-tauri/Cargo.toml',
     'src-tauri/Cargo.lock',
-    'scripts/nsis-hooks.nsh',
+    'src-tauri/installer/nsis-hooks.nsh',
     'updates/stable/latest.json'
 )
 $git = Get-Command git -ErrorAction SilentlyContinue
@@ -349,7 +349,7 @@ if (-not $npm) { throw 'npm.cmd was not found. Install Node.js and ensure npm is
 $androidBuildScript = Join-Path $PSScriptRoot 'android.ps1'
 Push-Location $projectRoot
 try {
-    & $npm.Source run windows:build
+    & $npm.Source run ci:windows
     if ($LASTEXITCODE -ne 0) { throw "Windows release build failed (exit $LASTEXITCODE)." }
 
     Write-Output 'Building the Android ARM64 release package.'

@@ -73,7 +73,9 @@ fn is_default_receive_root<R: Runtime>(app: &AppHandle<R>, root: &str) -> Result
 #[cfg(target_os = "android")]
 pub async fn export_received(task: crate::transfer::model::TaskRecord) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        RECEIVE_EXPORT.get().ok_or("Android directory service is not ready")?(task)
+        RECEIVE_EXPORT
+            .get()
+            .ok_or("Android directory service is not ready")?(task)
     })
     .await
     .map_err(|e| e.to_string())?

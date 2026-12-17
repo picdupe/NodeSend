@@ -35,7 +35,26 @@ impl TransferService {
         let Some(target) = task.targets.get(i).and_then(Option::as_ref) else {
             return Ok(());
         };
-        let target = Path::new(target);
+        Self::commit_staged_file_entry(
+            &task.conflict,
+            task.repair_files.contains(&i),
+            entry,
+            Path::new(target),
+            root,
+            stage,
+            i,
+        )
+    }
+
+    pub(in crate::transfer) fn commit_staged_file_entry(
+        conflict: &ConflictPolicy,
+        repair: bool,
+        entry: &super::super::model::FileEntry,
+        target: &Path,
+        root: &Path,
+        stage: &Path,
+        i: usize,
+    ) -> AppResult<()> {
         paths::ensure_under(root, target)?;
         if entry.directory {
             std::fs::create_dir_all(target)?;
@@ -45,42 +64,31 @@ impl TransferService {
             std::fs::create_dir_all(parent)?;
         }
         let part = stage.join(format!("{i}.part"));
-        let done = stage.join(format!("{i}.committed"));
         paths::ensure_under(root, &part)?;
-        paths::ensure_under(root, &done)?;
-        if done.exists() {
-            let metadata = std::fs::metadata(target)?;
-            if !metadata.is_file() || metadata.len() != entry.size {
-                return Err(AppError::Conflict(
-                    "Published file is missing or its size does not match the manifest".into(),
-                ));
-            }
+        // FileEnd is replayed after reconnects. An empty file has no chunks, so a
+        // repeated FileEnd must recognize its already-published target before
+        // creating another empty staging file.
+        if entry.size == 0
+            && std::fs::metadata(target)
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+        {
             return Ok(());
         }
-        if task.cache_files.contains(&i)
-            && !part.exists()
-            && task.relayed.get(i).copied().unwrap_or(0) >= entry.size
-            && std::fs::metadata(target).is_ok_and(|m| m.is_file() && m.len() == entry.size)
-        {
+        // 非空文件没有暂存文件时，表示它已发布；最终统一元数据扫描负责核对目标。
+        if entry.size > 0 && !part.exists() {
             return Ok(());
         }
         if !part.exists() && entry.size == 0 {
             std::fs::create_dir_all(stage)?;
-            std::fs::File::create(&part)?.sync_all()?;
-        }
-        if std::fs::metadata(&part)?.len() != entry.size {
-            return Err(AppError::Conflict(
-                "Received file size does not match the manifest".into(),
-            ));
+            std::fs::File::create(&part)?;
         }
         if target.exists() {
             if same_file::is_same_file(&part, target).unwrap_or(false) {
-                std::fs::write(&done, b"same")?;
                 return Ok(());
             }
-            if task.repair_files.contains(&i) {
+            if repair {
                 remove_published_file(target)?;
-            } else if matches!(task.conflict, ConflictPolicy::Overwrite) {
+            } else if matches!(conflict, &ConflictPolicy::Overwrite) {
                 let backup = stage.join(format!("{i}.previous"));
                 if !backup.exists() {
                     std::fs::rename(target, &backup)?;
@@ -89,7 +97,7 @@ impl TransferService {
                         "Target changed again during recovery; check the conflicting file".into(),
                     ));
                 }
-            } else if matches!(task.conflict, ConflictPolicy::Skip) {
+            } else if matches!(conflict, &ConflictPolicy::Skip) {
                 return Ok(());
             } else {
                 return Err(AppError::Conflict(format!(
@@ -105,19 +113,6 @@ impl TransferService {
             }
             return Err(AppError::Io(err));
         }
-        let metadata = std::fs::metadata(target)?;
-        if !metadata.is_file() || metadata.len() != entry.size {
-            return Err(AppError::Conflict(
-                "Published file is missing or its size does not match the manifest".into(),
-            ));
-        }
-        let modified = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        std::fs::write(&done, format!("owned|{}|{modified}", metadata.len()))?;
         Ok(())
     }
 
@@ -144,64 +139,8 @@ impl TransferService {
                 }
                 continue;
             }
-            if task.cache_files.contains(&i) && !stage.join(format!("{i}.committed")).exists() {
-                if task.relayed.get(i).copied().unwrap_or(0) >= entry.size
-                    && target.is_file()
-                    && std::fs::metadata(target)
-                        .map(|m| m.len() == entry.size)
-                        .unwrap_or(false)
-                {
-                    remove_published_file(target)?;
-                }
-                continue;
-            }
-            let marker = stage.join(format!("{i}.committed"));
             let backup = stage.join(format!("{i}.previous"));
-            if !marker.is_file() {
-                if backup.exists() {
-                    if !target.exists() {
-                        std::fs::rename(&backup, target)?;
-                    } else {
-                        let name = target
-                            .file_name()
-                            .and_then(|v| v.to_str())
-                            .unwrap_or("recovered");
-                        let mut recovery = target.with_file_name(format!(
-                            "{name}.nodesend-recovered-{}-{i}",
-                            paths::safe_component(&task.id)
-                        ));
-                        let mut suffix = 1usize;
-                        while recovery.exists() {
-                            recovery = target.with_file_name(format!(
-                                "{name}.nodesend-recovered-{}-{i}-{suffix}",
-                                paths::safe_component(&task.id)
-                            ));
-                            suffix += 1;
-                        }
-                        std::fs::rename(&backup, &recovery)?;
-                        tracing::warn!(path = %recovery.display(), "Missing commit marker; the file was saved as a recovery copy before replacement");
-                    }
-                } else if target.exists() && Self::looks_fully_received(task, i, target, entry) {
-                    remove_published_file(target)?;
-                }
-                continue;
-            }
-            let marker_value = std::fs::read_to_string(&marker).unwrap_or_default();
-            if marker_value.trim() == "same" {
-                continue;
-            }
-            let owned = if marker_value.trim().is_empty() {
-                false
-            } else if let Some(expected) = marker_value.strip_prefix("owned|") {
-                let mut fields = expected.split('|');
-                let expected_len = fields.next().and_then(|v| v.parse::<u64>().ok());
-                let _ = fields.next();
-                std::fs::metadata(target)
-                    .map(|metadata| metadata.is_file() && expected_len == Some(metadata.len()))
-                    .unwrap_or(false)
-            } else {
-                false
-            };
+            let owned = target.exists() && Self::looks_fully_received(task, i, target, entry);
             if backup.exists() {
                 if target.exists() && owned {
                     remove_published_file(target)?;
@@ -228,7 +167,7 @@ impl TransferService {
                     std::fs::rename(&backup, &recovery)?;
                     tracing::warn!(path = %recovery.display(), "Target changed before cancellation; original file was saved as a recovery copy");
                 }
-            } else if owned && target.exists() {
+            } else if owned {
                 remove_published_file(target)?;
             }
         }

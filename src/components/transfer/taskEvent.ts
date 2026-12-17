@@ -42,6 +42,7 @@ const exactEvents: Record<string, string> = {
   'The process ended unexpectedly. Waiting to restore the task connection': 'unexpectedExit',
   'The user exited from the tray. The task is offline and can be resumed manually': 'exitedFromTray',
   'The receiver declined the transfer': 'receiverRejected',
+  'The receiver accepted the transfer': 'peerAccepted',
   'Acceptance confirmed. Receiving started': 'receiveStarted',
   'The peer was notified to stop automatic reconnection because the app is exiting': 'appExitNotified',
   'All files were saved and committed. Transfer completion was acknowledged': 'filesCommitted',
@@ -136,7 +137,7 @@ export function translateTaskEvent(value: string, t: Translate): string {
   dynamic = message.match(/^Synchronized peer task status: (.*)$/i);
   if (dynamic) {
     const statusKeys: Record<string, string> = {
-      resumed: 'resumed', paused: 'paused', finish: 'finish', offline: 'offline',
+      resumed: 'resumed', accepted: 'accepted', paused: 'paused', finish: 'finish', offline: 'offline',
       cancelled: 'cancelled', rejected: 'rejected',
     };
     const statusKey = statusKeys[dynamic[1].toLowerCase()];

@@ -51,7 +51,7 @@ mod chunk_lookup_tests {
 
     #[test]
     fn lookup_matches_wire_indices_across_empty_files_and_directories() {
-        for chunk_size in [262144, 1048576, 4194304] {
+        for chunk_size in [262144, 1048576, 4194304, 8388608] {
             let manifest = Manifest::new(
                 [
                     (true, 0),
@@ -96,10 +96,6 @@ pub struct FileEntry {
     /// 显示文件名（`path` 的最后一段），接收端在清单落库时写入。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
-    /// 稳定的缓存文件名（`<NodeID>-<文件名>`，冲突时追加序号）。
-    /// 只在接收端生成并持久化；发送端清单里为空，不参与指纹。
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub cache_name: String,
 }
 impl PartialEq for FileEntry {
     /// 缓存名称属于接收端本地派生的元数据，不参与「条目是否变化」的比较；
@@ -113,14 +109,19 @@ impl PartialEq for FileEntry {
 }
 impl Eq for FileEntry {}
 impl FileEntry {
-    /// 清单指纹的逐条编码：长度前缀 + 字段，跨端字节一致。
-    /// 用于「分片传输后校验完整性」——两端各自按同一顺序增量哈希同一编码。
+    /// 路径清单的逐条编码；目录用尾随 `/` 标记，不在线上传输文件元数据。
     pub fn hash_into(&self, hasher: &mut Sha256) {
-        hasher.update((self.path.len() as u32).to_le_bytes());
-        hasher.update(self.path.as_bytes());
-        hasher.update(self.size.to_le_bytes());
-        hasher.update(self.modified_ms.to_le_bytes());
-        hasher.update([self.directory as u8]);
+        let path = wire_manifest_path(self);
+        hasher.update((path.len() as u32).to_le_bytes());
+        hasher.update(path.as_bytes());
+    }
+}
+
+pub(crate) fn wire_manifest_path(entry: &FileEntry) -> String {
+    if entry.directory && !entry.path.ends_with('/') {
+        format!("{}/", entry.path)
+    } else {
+        entry.path.clone()
     }
 }
 
@@ -147,7 +148,7 @@ impl Default for ManifestDigest {
 }
 
 /// `Offer` 携带的清单摘要（不含条目明细）：让接收端在收到分片清单前就能建立任务、判断重复请求。
-/// 条目明细随后由 `ManifestChunk` 分片流式送达，`digest` 覆盖全部条目用于最终校验。
+/// 路径随后由 `ManifestChunk` 分片流式送达，`digest` 覆盖路径与目录标记。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OfferSummary {
     #[serde(default)]
@@ -235,7 +236,7 @@ impl<'de> Deserialize<'de> for SourceRoot {
         }
     }
 }
-/// 清单的内存明细 + 线协议/持久化元数据。
+/// 发送端内存清单保留完整元数据；线上只发送路径，接收端大小在收到 FileEnd 后更新。
 ///
 /// `entries` 为完整条目明细；`prefix` 是「全局块号 → 文件」的前缀和缓存
 /// （懒建、单飞），仅用于把 `chunk(index)` 的线性扫描降为二分查找，不参与序列化与相等性比较。
@@ -350,7 +351,7 @@ impl Manifest {
     pub fn entries(&self) -> &[FileEntry] {
         &self.entries
     }
-    /// 清单内容指纹：按顺序对全部条目做增量 SHA-256。
+    /// 路径清单指纹：按顺序对路径与目录标记做增量 SHA-256。
     pub fn digest(&self) -> String {
         let mut hasher = ManifestDigest::new();
         for entry in &self.entries {
@@ -359,7 +360,9 @@ impl Manifest {
         hasher.finish()
     }
     pub fn validate(&self) -> AppResult<()> {
-        if self.entries.is_empty() || ![262144, 1048576, 4194304].contains(&self.chunk_size) {
+        if self.entries.is_empty()
+            || ![262144, 1048576, 4194304, 8388608].contains(&self.chunk_size)
+        {
             return Err(AppError::BadRequest(
                 "Invalid manifest or chunk size".into(),
             ));
@@ -478,7 +481,7 @@ pub enum ConflictPolicy {
 ///
 /// 持久化拆分（Stage 2）：`transfer_tasks.record` 只保存「小标量」字段（本结构中标了
 /// `#[serde(skip)]` 的字段全部不进 JSON）；清单明细、完成块、目标路径、转写进度、
-/// 跳过文件分别落在 `task_entries` / `task_chunks` / `task_targets` / `task_relay` /
+/// 跳过文件分别落在 `task_entries` / `task_chunks` / `task_targets` /
 /// `task_skipped` 表，按行增量读写。这样 `persist()`（每次 `edit()` 都会调用）的开销
 /// 与文件数无关，百万级清单也不会「每收一块就重写上百 MB JSON」。
 ///
@@ -509,10 +512,6 @@ pub struct TaskRecord {
     pub updated_at: String,
     pub created_at: String,
     pub allow_public: bool,
-    /// 是否启用「缓存盘中转」：接收只写缓存盘，目标盘仅由转写任务连续顺序写。
-    /// 缓存盘与目标盘同卷时在 `decide` 阶段置为 false（自动回退直写）。
-    #[serde(default)]
-    pub use_cache: bool,
     /// 清单块大小与校验开关（原 `manifest` 内字段，移到标量以便不加载明细即可判块）。
     #[serde(default)]
     pub chunk_size: u64,
@@ -539,24 +538,12 @@ pub struct TaskRecord {
     /// 已落盘完成字节数（不含被跳过文件），随完成块增量推进。
     #[serde(default)]
     pub completed_bytes: u64,
-    /// 已转写字节数汇总（仅缓存中转模式），O(1) 判定「转写是否已完成」。
-    #[serde(default)]
-    pub relayed_total: u64,
-    /// 转写目标字节数汇总（`decide` 时按目标集合算出）。
-    #[serde(default)]
-    pub relay_target_bytes: u64,
     /// 因源文件变化被跳过的字节数，用于快照中扣除未发送部分。
     #[serde(default)]
     pub skipped_bytes: u64,
     /// 因源文件变化被跳过的条目路径（有上限，仅用于界面提示，避免标量无界增长）。
     #[serde(default)]
     pub skipped_paths: Vec<String>,
-    /// 接受任务时选择使用 SSD 缓存的文件索引；未包含的文件直接写目标盘。
-    #[serde(default)]
-    pub cache_files: BTreeSet<usize>,
-    /// 缓存文件集合变化时递增，使运行中的转写任务重载缓存计划。
-    #[serde(default)]
-    pub cache_plan_revision: u64,
     #[serde(default)]
     pub resume_requested: bool,
     #[serde(default)]
@@ -575,7 +562,7 @@ pub struct TaskRecord {
     pub state_revision: u64,
     #[serde(default)]
     pub remote_state_revision: u64,
-    /// 清单内容指纹（`Offer` 摘要携带）：用于重复请求的内容一致性与收完后校验。
+    /// 路径清单指纹（`Offer` 摘要携带）：用于重复请求与清单接收校验。
     #[serde(default)]
     pub digest: String,
     #[serde(default)]
@@ -593,19 +580,12 @@ pub struct TaskRecord {
     /// 运行期清单明细：启动时不加载，按需从 `task_entries` 载入（见 `TransferService`）。
     #[serde(skip)]
     pub manifest: Manifest,
-    /// 运行期缓存名称去重计数（清理后的基名 → 已分配数量）。
-    /// 只用于清单分页到达时保持序号连续；重启后由已持久化的清单重建。
-    #[serde(skip)]
-    pub cache_name_seq: std::collections::HashMap<String, usize>,
     /// 运行期完成块集合：来自 `task_chunks`。
     #[serde(skip)]
     pub completed: BTreeSet<usize>,
     /// 运行期目标路径：来自 `task_targets`（未选中的条目为 `None`）。
     #[serde(skip)]
     pub targets: Vec<Option<String>>,
-    /// 运行期每文件转写字节数：来自 `task_relay`。
-    #[serde(skip)]
-    pub relayed: Vec<u64>,
     /// 运行期跳过文件集合：来自 `task_skipped`。
     #[serde(skip)]
     pub skipped_files: BTreeSet<usize>,
@@ -619,7 +599,6 @@ impl TaskRecord {
     pub fn bulk_loaded(&self) -> bool {
         self.manifest.entries.len() == self.file_count
             && (self.targets.len() == self.file_count || self.targets.is_empty())
-            && (self.relayed.len() == self.file_count || self.relayed.is_empty())
     }
     /// 用清单初始化记录：写入汇总标量并挂载运行期明细（创建任务时调用）。
     pub fn attach_manifest(&mut self, manifest: Manifest) {
@@ -689,7 +668,10 @@ impl TaskRecord {
                 self.directory_count.max(self.scan_progress_directories),
             )
         } else {
-            (self.file_count, self.directory_count)
+            (
+                self.file_count.max(self.scan_progress_count),
+                self.directory_count.max(self.scan_progress_directories),
+            )
         };
         let file_name = if !self.file_name.is_empty() {
             self.file_name.clone()
@@ -718,6 +700,7 @@ impl TaskRecord {
             status: self.status.clone(),
             scan_complete: self.scan_complete,
             top_level_count: self.top_level_count,
+            manifest_received_count: self.file_count,
             file_count,
             directory_count,
             total_bytes: self.total_size.saturating_sub(self.skipped_bytes),
@@ -767,6 +750,8 @@ pub struct TaskSnapshot {
     pub status: String,
     pub scan_complete: bool,
     pub top_level_count: usize,
+    /// 已收到的路径数；与预扫描总数分开，供接收请求判断根路径是否就绪。
+    pub manifest_received_count: usize,
     pub file_count: usize,
     pub directory_count: usize,
     pub total_bytes: u64,
@@ -785,8 +770,4 @@ pub fn random_id() -> String {
 }
 pub fn incoming_id(peer: &str, wire: &str) -> String {
     format!("in-{peer}-{wire}")
-}
-
-pub(crate) fn file_version(file: usize, entry: &FileEntry) -> String {
-    format!("{file}:{}:{}", entry.size, entry.modified_ms)
 }

@@ -1,0 +1,107 @@
+name: Release NodeSend
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nodesend-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Android Rust target and NDK bridge
+        shell: pwsh
+        run: |
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android build components
+        shell: pwsh
+        run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'ndk;27.2.12479018'
+
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Configure release credentials
+        shell: pwsh
+        env:
+          GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+        run: |
+          if (-not $env:GITHUB_RELEASE_TOKEN) { throw 'Configure GITHUB_RELEASE_TOKEN with contents and releases write access.' }
+          if (-not $env:GITCODE_TOKEN) { throw 'Configure the GITCODE_TOKEN repository secret before running a release.' }
+          if (git config --local --get-all http.https://github.com/.extraheader 2>$null) {
+            git config --local --unset-all http.https://github.com/.extraheader
+          }
+          git config --global credential.helper store
+          "protocol=https`nhost=github.com`nusername=x-access-token`npassword=$env:GITHUB_RELEASE_TOKEN`n`n" | git credential approve
+          "protocol=https`nhost=gitcode.com`nusername=nodesend-ci`npassword=$env:GITCODE_TOKEN`n`n" | git credential approve
+          git remote add gitcode https://gitcode.com/picdupe/NodeSend.git
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+      - name: Configure release signing keys
+        shell: pwsh
+        env:
+          TAURI_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.NODESEND_ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.NODESEND_ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.NODESEND_ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.NODESEND_ANDROID_KEY_PASSWORD }}
+        run: |
+          if (-not $env:TAURI_SIGNING_KEY) { throw 'Configure TAURI_SIGNING_PRIVATE_KEY in repository secrets.' }
+          if (-not $env:ANDROID_KEYSTORE_BASE64) { throw 'Configure NODESEND_ANDROID_KEYSTORE_BASE64 in repository secrets.' }
+          New-Item -ItemType Directory -Force signing | Out-Null
+          $updaterKeyPath = Join-Path (Get-Location) 'signing/nodesend-updater.key'
+          [IO.File]::WriteAllText($updaterKeyPath, $env:TAURI_SIGNING_KEY, [Text.UTF8Encoding]::new($false))
+          "TAURI_SIGNING_PRIVATE_KEY=$updaterKeyPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$env:TAURI_SIGNING_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $keystorePath = Join-Path (Get-Location) 'signing/nodesend-upload.keystore'
+          [IO.File]::WriteAllBytes($keystorePath, [Convert]::FromBase64String($env:ANDROID_KEYSTORE_BASE64))
+          "NODESEND_KEYSTORE=$keystorePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NODESEND_KEY_ALIAS=$env:ANDROID_KEY_ALIAS" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NODESEND_STORE_PASSWORD=$env:ANDROID_STORE_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NODESEND_KEY_PASSWORD=$env:ANDROID_KEY_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build and publish release from CI
+        shell: pwsh
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: ./ci/release.ps1

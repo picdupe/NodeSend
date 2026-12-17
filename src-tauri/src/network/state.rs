@@ -342,7 +342,7 @@ async fn exchange(
                             return Ok::<(), AppError>(());
                         }
                     }
-                    if status == "resumed"
+                    if matches!(status.as_str(), "resumed" | "accepted")
                         && transfers.record(id)?.direction == "send"
                         && !transfers.is_active(id)
                     {

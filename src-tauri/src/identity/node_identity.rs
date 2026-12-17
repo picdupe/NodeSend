@@ -61,7 +61,8 @@ impl NodeIdentity {
         }
         if paths.identity_cert.exists() && !paths.identity_key.exists() {
             return Err(AppError::Crypto(
-                "Identity private key is missing; refusing to overwrite an existing Node identity".into(),
+                "Identity private key is missing; refusing to overwrite an existing Node identity"
+                    .into(),
             ));
         }
         if paths.identity_key.exists() && paths.identity_cert.exists() {
@@ -74,8 +75,9 @@ impl NodeIdentity {
     fn load(paths: &AppPaths) -> AppResult<Arc<Self>> {
         let key_pem = std::fs::read_to_string(&paths.identity_key)?;
         let mut cert_pem = std::fs::read_to_string(&paths.identity_cert)?;
-        let signing_key = SigningKey::from_pkcs8_pem(&key_pem)
-            .map_err(|err| AppError::Crypto(format!("Failed to load identity private key: {err}")))?;
+        let signing_key = SigningKey::from_pkcs8_pem(&key_pem).map_err(|err| {
+            AppError::Crypto(format!("Failed to load identity private key: {err}"))
+        })?;
         let node_id = node_id_from_key(&signing_key);
         if !certificate_matches(&cert_pem, &node_id) {
             cert_pem = self_signed_cert(&key_pem, &node_id)?;
@@ -226,12 +228,14 @@ pub fn is_node_id(raw: &str) -> bool {
 
 /// 生成与 node_id 绑定的 ECDSA P-256 自签名证书（基线 §3）。
 fn self_signed_cert(key_pem: &str, node_id: &str) -> AppResult<String> {
-    let key_pair = KeyPair::from_pem(key_pem).map_err(|err| {
-        AppError::Certificate(format!("Failed to import key into rcgen: {err}"))
-    })?;
+    let key_pair = KeyPair::from_pem(key_pem)
+        .map_err(|err| AppError::Certificate(format!("Failed to import key into rcgen: {err}")))?;
 
-    let mut params = CertificateParams::new(Vec::<String>::new())
-        .map_err(|err| AppError::Certificate(format!("Failed to initialize certificate parameters: {err}")))?;
+    let mut params = CertificateParams::new(Vec::<String>::new()).map_err(|err| {
+        AppError::Certificate(format!(
+            "Failed to initialize certificate parameters: {err}"
+        ))
+    })?;
     params.key_usages = vec![
         KeyUsagePurpose::DigitalSignature,
         KeyUsagePurpose::KeyAgreement,
@@ -241,8 +245,8 @@ fn self_signed_cert(key_pem: &str, node_id: &str) -> AppResult<String> {
     params.distinguished_name = dn;
     params.subject_alt_names = vec![]; // 证书与 Node ID 绑定，不写 IP/主机名
 
-    let cert = params
-        .self_signed(&key_pair)
-        .map_err(|err| AppError::Certificate(format!("Failed to issue self-signed certificate: {err}")))?;
+    let cert = params.self_signed(&key_pair).map_err(|err| {
+        AppError::Certificate(format!("Failed to issue self-signed certificate: {err}"))
+    })?;
     Ok(cert.pem())
 }

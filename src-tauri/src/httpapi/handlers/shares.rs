@@ -44,8 +44,8 @@ use crate::error::{AppError, AppResult};
 use crate::httpapi::{security, tree};
 use crate::share::repository as share_repo;
 use crate::share::{ShareConfig, SharePublic};
-use serde_json::{json, Value};
 use base64::Engine as _;
+use serde_json::{json, Value};
 
 const PROTOCOL_VERSION: &str = "0.1";
 const DEFAULT_TREE_DEPTH: u32 = 3;
@@ -135,11 +135,7 @@ pub async fn browser_webdav_path(
     serve_http_webdav(state, share_name, request).await
 }
 
-async fn serve_http_webdav(
-    state: HttpState,
-    share_name: String,
-    mut request: Request,
-) -> Response {
+async fn serve_http_webdav(state: HttpState, share_name: String, mut request: Request) -> Response {
     let port = listener_port(request.headers()).unwrap_or(8193);
     let share = match share_repo::get_by_protocol_share_name(
         &state.db,
@@ -162,9 +158,17 @@ async fn serve_http_webdav(
         .get(header::AUTHORIZATION)
         .and_then(|header| header.to_str().ok())
         .and_then(|header| header.strip_prefix("Basic "))
-        .and_then(|encoded| base64::engine::general_purpose::STANDARD.decode(encoded).ok())
+        .and_then(|encoded| {
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .ok()
+        })
         .and_then(|decoded| String::from_utf8(decoded).ok())
-        .and_then(|value| value.split_once(':').map(|(username, password)| (username.to_owned(), password.to_owned())));
+        .and_then(|value| {
+            value
+                .split_once(':')
+                .map(|(username, password)| (username.to_owned(), password.to_owned()))
+        });
     let token = credentials.and_then(|(username, password)| {
         (share.access_mode == crate::share::AccessMode::Password
             && username == share.access_username.as_deref().unwrap_or_default())
@@ -227,8 +231,7 @@ pub async fn browser_named_root(
         return Ok(not_found_response());
     }
     let session_token = (share.access_mode == crate::share::AccessMode::Password
-        && browser_cookie(&headers, "nodesend_share_id").as_deref()
-        == Some(share.id.as_str()))
+        && browser_cookie(&headers, "nodesend_share_id").as_deref() == Some(share.id.as_str()))
     .then(|| browser_session_token(&headers))
     .flatten();
     let token = match share.access_mode {
@@ -238,19 +241,17 @@ pub async fn browser_named_root(
         crate::share::AccessMode::Trusted => return Ok(not_found_response()),
     };
     if share.access_mode == crate::share::AccessMode::Password && token.is_none() {
-        return Ok(browser_login_document(
-            &share.name,
-            &browser_ui_language(&state)?,
-        ).into_response());
+        return Ok(
+            browser_login_document(&share.name, &browser_ui_language(&state)?).into_response(),
+        );
     }
     if let Err(error) = authorize_request(&state, &share.id, token.clone(), &headers) {
         if share.access_mode == crate::share::AccessMode::Password
             && matches!(error, AppError::Forbidden(_))
         {
-            return Ok(browser_login_document(
-                &share.name,
-                &browser_ui_language(&state)?,
-            ).into_response());
+            return Ok(
+                browser_login_document(&share.name, &browser_ui_language(&state)?).into_response(),
+            );
         }
         if share.access_mode == crate::share::AccessMode::Token
             && matches!(error, AppError::NotFound(_))
@@ -374,10 +375,42 @@ fn browser_login_document(share_name: &str, language: &str) -> Html<String> {
         .replace('"', "&quot;")
         .replace('\'', "&#39;");
     let (title, heading, username, password, login, invalid, failed) = match language {
-        "zh-TW" => ("登入共享", "登入共享資料夾", "使用者名稱", "密碼", "登入", "使用者名稱或密碼錯誤", "登入失敗，請重試"),
-        "en-US" => ("Sign in to share", "Sign in to shared folder", "Username", "Password", "Sign in", "Incorrect username or password", "Sign-in failed. Please try again."),
-        "ja-JP" => ("共有にログイン", "共有フォルダーにログイン", "ユーザー名", "パスワード", "ログイン", "ユーザー名またはパスワードが正しくありません", "ログインに失敗しました。もう一度お試しください。"),
-        _ => ("登录共享", "登录共享目录", "用户名", "密码", "登录", "用户名或密码错误", "登录失败，请重试"),
+        "zh-TW" => (
+            "登入共享",
+            "登入共享資料夾",
+            "使用者名稱",
+            "密碼",
+            "登入",
+            "使用者名稱或密碼錯誤",
+            "登入失敗，請重試",
+        ),
+        "en-US" => (
+            "Sign in to share",
+            "Sign in to shared folder",
+            "Username",
+            "Password",
+            "Sign in",
+            "Incorrect username or password",
+            "Sign-in failed. Please try again.",
+        ),
+        "ja-JP" => (
+            "共有にログイン",
+            "共有フォルダーにログイン",
+            "ユーザー名",
+            "パスワード",
+            "ログイン",
+            "ユーザー名またはパスワードが正しくありません",
+            "ログインに失敗しました。もう一度お試しください。",
+        ),
+        _ => (
+            "登录共享",
+            "登录共享目录",
+            "用户名",
+            "密码",
+            "登录",
+            "用户名或密码错误",
+            "登录失败，请重试",
+        ),
     };
     Html(format!(
         r#"<!doctype html><html lang="{language}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>{title} - NodeSend</title><style>
@@ -555,12 +588,7 @@ fn browser_share(state: &HttpState, headers: &HeaderMap) -> AppResult<(String, S
         .clone()
         .or_else(|| browser_cookie(headers, "nodesend_share_id"))
         .ok_or_else(|| AppError::NotFound("Open an HTTP share link first".into()))?;
-    let share = authorize_request(
-        state,
-        &id,
-        browser_session_token(headers),
-        headers,
-    )?;
+    let share = authorize_request(state, &id, browser_session_token(headers), headers)?;
     Ok((id, share))
 }
 
@@ -1158,12 +1186,11 @@ pub async fn search(
     let include_directories = query.r#type.as_deref() != Some("file");
     let include_files = query.r#type.as_deref() != Some("dir");
     let root = share.path_ref().canonicalize()?;
-    let directory = security::resolve_existing(
-        &root,
-        query.path.as_deref().unwrap_or_default(),
-    )?;
+    let directory = security::resolve_existing(&root, query.path.as_deref().unwrap_or_default())?;
     if !directory.is_dir() {
-        return Err(AppError::BadRequest("Search path is not a directory".into()));
+        return Err(AppError::BadRequest(
+            "Search path is not a directory".into(),
+        ));
     }
     let directory_tree = state
         .directory_tree_for(&share.id)
@@ -1187,7 +1214,9 @@ pub async fn search(
             );
         }
         if include_files {
-            results.extend(search_current_directory_files(&root, &directory, &needle, limit)?);
+            results.extend(search_current_directory_files(
+                &root, &directory, &needle, limit,
+            )?);
         }
         results.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
         results.truncate(limit);

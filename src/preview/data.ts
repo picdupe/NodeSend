@@ -4,7 +4,7 @@ import i18next from 'i18next';
 
 const remote = 'b'.repeat(64);
 const entries = [{ path: 'design.pdf', size: 2400000, modified_ms: 0, directory: false }, { path: 'cover.png', size: 850000, modified_ms: 0, directory: false }];
-const task: TransferTask = { id: 'preview-incoming', peer_id: remote, peer_name: 'Sample laptop', direction: 'receive', status: 'waiting', scan_complete: true, top_level_count: entries.length, file_count: entries.length, directory_count: 0, total_bytes: 3250000, completed_bytes: 0, transport: 'quic', error: null, destination: null, events: ['Sample receive request'], created_at: new Date().toISOString(), verify_hash: false, android_media_library: false, receive_directories: [] };
+const task: TransferTask = { id: 'preview-incoming', peer_id: remote, peer_name: 'Sample laptop', direction: 'receive', status: 'waiting', scan_complete: true, top_level_count: entries.length, manifest_received_count: entries.length, file_count: entries.length, directory_count: 0, total_bytes: 3250000, completed_bytes: 0, transport: 'quic', error: null, destination: null, events: ['Sample receive request'], created_at: new Date().toISOString(), verify_hash: false, android_media_library: false, receive_directories: [] };
 const state: NetworkStatus = {
   node_id: 'a'.repeat(64), display_name: 'Preview device', tcp_port: 58082, quic_port: 58082,
   addresses: ['192.0.2.1'], receive_directory: 'Downloads/NodeSend', receive_policy: 'ask', media_library_enabled: false,

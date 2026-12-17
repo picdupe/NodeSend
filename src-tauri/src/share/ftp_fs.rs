@@ -68,11 +68,7 @@ impl FtpMultiplexFs {
         Self { shares }
     }
 
-    fn route<'a>(
-        &self,
-        user: &FtpUser,
-        path: &'a Path,
-    ) -> Result<Option<(FtpShare, PathBuf)>> {
+    fn route<'a>(&self, user: &FtpUser, path: &'a Path) -> Result<Option<(FtpShare, PathBuf)>> {
         let raw = path.to_string_lossy();
         let raw = raw.trim_start_matches(|character| character == '/' || character == '\\');
         if raw.is_empty() {
@@ -88,8 +84,7 @@ impl FtpMultiplexFs {
             .unwrap_or_else(|error| error.into_inner())
             .values()
             .find(|share| {
-                share.name.eq_ignore_ascii_case(name)
-                    && user.allowed_share_ids.contains(&share.id)
+                share.name.eq_ignore_ascii_case(name) && user.allowed_share_ids.contains(&share.id)
             })
             .cloned()
             .ok_or_else(not_found)?;
@@ -100,7 +95,6 @@ impl FtpMultiplexFs {
         };
         Ok(Some((share, inner)))
     }
-
 }
 
 fn not_found() -> Error {
@@ -113,7 +107,10 @@ fn not_found() -> Error {
 fn permission_denied() -> Error {
     Error::new(
         ErrorKind::PermissionDenied,
-        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "FTP share access denied"),
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "FTP share access denied",
+        ),
     )
 }
 
@@ -161,13 +158,7 @@ impl StorageBackend<FtpUser> for FtpMultiplexFs {
         share.filesystem.get(user, inner, start_pos).await
     }
 
-    async fn put<P, R>(
-        &self,
-        user: &FtpUser,
-        input: R,
-        path: P,
-        start_pos: u64,
-    ) -> Result<u64>
+    async fn put<P, R>(&self, user: &FtpUser, input: R, path: P, start_pos: u64) -> Result<u64>
     where
         P: AsRef<Path> + Send + fmt::Debug,
         R: tokio::io::AsyncRead + Send + Sync + Unpin + 'static,
@@ -176,20 +167,12 @@ impl StorageBackend<FtpUser> for FtpMultiplexFs {
         share.filesystem.put(user, input, inner, start_pos).await
     }
 
-    async fn del<P: AsRef<Path> + Send + fmt::Debug>(
-        &self,
-        user: &FtpUser,
-        path: P,
-    ) -> Result<()> {
+    async fn del<P: AsRef<Path> + Send + fmt::Debug>(&self, user: &FtpUser, path: P) -> Result<()> {
         let (share, inner) = self.route(user, path.as_ref())?.ok_or_else(not_found)?;
         share.filesystem.del(user, inner).await
     }
 
-    async fn mkd<P: AsRef<Path> + Send + fmt::Debug>(
-        &self,
-        user: &FtpUser,
-        path: P,
-    ) -> Result<()> {
+    async fn mkd<P: AsRef<Path> + Send + fmt::Debug>(&self, user: &FtpUser, path: P) -> Result<()> {
         let (share, inner) = self.route(user, path.as_ref())?.ok_or_else(not_found)?;
         share.filesystem.mkd(user, inner).await
     }
@@ -208,20 +191,12 @@ impl StorageBackend<FtpUser> for FtpMultiplexFs {
         from_share.filesystem.rename(user, from_path, to_path).await
     }
 
-    async fn rmd<P: AsRef<Path> + Send + fmt::Debug>(
-        &self,
-        user: &FtpUser,
-        path: P,
-    ) -> Result<()> {
+    async fn rmd<P: AsRef<Path> + Send + fmt::Debug>(&self, user: &FtpUser, path: P) -> Result<()> {
         let (share, inner) = self.route(user, path.as_ref())?.ok_or_else(not_found)?;
         share.filesystem.rmd(user, inner).await
     }
 
-    async fn cwd<P: AsRef<Path> + Send + fmt::Debug>(
-        &self,
-        user: &FtpUser,
-        path: P,
-    ) -> Result<()> {
+    async fn cwd<P: AsRef<Path> + Send + fmt::Debug>(&self, user: &FtpUser, path: P) -> Result<()> {
         let path = path.as_ref();
         if path == Path::new("/") || path == Path::new("\\") || path.as_os_str().is_empty() {
             return Err(not_found());

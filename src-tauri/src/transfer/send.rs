@@ -1,6 +1,6 @@
 use super::{
     model::{Manifest, ManifestDigest, TaskRecord},
-    source, TransferService, MANIFEST_BATCH, MANIFEST_PAGE,
+    source, TransferService, MANIFEST_PAGE,
 };
 use crate::{
     error::{AppError, AppResult},
@@ -12,7 +12,7 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     sync::{
         atomic::{AtomicI64, Ordering},
         Arc,
@@ -30,59 +30,20 @@ struct ScanStream {
     /// 扫描过程中是否顺带发送已就绪文件的数据（补齐扫描时为 false：数据早前已发）。
     send_data: bool,
     entries: Vec<super::model::FileEntry>,
-    pending_files: VecDeque<(usize, usize)>,
-    sent_chunks: BTreeSet<usize>,
     chunk_count: usize,
     total_size: u64,
     directories: usize,
     digest: ManifestDigest,
-    /// 已扫描但尚未落库的条目：累计到 [`MANIFEST_PAGE`] 再一次性写库，
-    /// 这样每帧仍按 [`MANIFEST_BATCH`] 小批量发送（先发先算），
-    /// 但数据库事务按 5000 条摊销。
+    /// 已扫描但尚未落库的条目：按批次保存，避免每个文件都单独提交数据库事务。
     db_buffer: Vec<super::model::FileEntry>,
     /// `db_buffer` 首条在清单中的下标。
     db_buffer_start: usize,
-    cache_restart: Option<Vec<usize>>,
+    pending_repairs: Option<Vec<usize>>,
 }
-impl TransferService {
-    async fn prepare_remote_file(
-        &self,
-        channel: &mut Channel,
-        task: &TaskRecord,
-        file: usize,
-    ) -> AppResult<Option<Vec<usize>>> {
-        loop {
-            if !self.wait_remote_resume(&task.id).await? {
-                return Err(AppError::Conflict(
-                    "Remote task ended before the file could be prepared".into(),
-                ));
-            }
-            match channel
-                .request(&Request::PrepareFile {
-                    id: task.wire_id.clone(),
-                    file,
-                })
-                .await?
-            {
-                Response::Ack => return Ok(None),
-                Response::Repair { files } => return Ok(Some(files)),
-                Response::State {
-                    status, revision, ..
-                } if ["paused", "remote_paused"].contains(&status.as_str()) => {
-                    if status == "paused" {
-                        self.apply_remote_state(&task.peer_id, &task.wire_id, revision, "paused")
-                            .await?;
-                    }
-                }
-                _ => {
-                    return Err(AppError::Conflict(
-                        "Unexpected response while preparing the remote file".into(),
-                    ))
-                }
-            }
-        }
-    }
 
+type StreamingFile = (usize, usize, super::model::FileEntry);
+type StreamingPayload = (usize, u64, Vec<u8>, Option<String>);
+impl TransferService {
     async fn source_read_failed(
         &self,
         control: &mut Channel,
@@ -149,20 +110,88 @@ impl TransferService {
         )
     }
 
-    /// 从 `scanner`（已定位到 `first` 之前）继续逐批扫描并增量交付清单，
+    /// 从 `scanner`（已定位到 `first` 之前）逐条扫描并增量交付清单，
     /// 直到扫完；返回扫描结束时的条目游标。
     ///
-    /// 每批都：发清单分片（必要时跳过已交付前缀）→ 累加摘要/计数 →
-    /// 累计到落库批次后写库并推进游标 →（可选）发送已就绪文件的数据。
+    /// 每个条目都先发给接收端并累加摘要/计数；发送端清单按批次落库，数据文件在
+    /// 路径确认后立即进入有界并行发送队列。
     /// 任何一步发现任务被停止都会立即返回。
     async fn stream_scan(
-        &self,
+        self: &Arc<Self>,
         control: &mut Channel,
         task: &TaskRecord,
         state: &mut ScanStream,
         mut scanner: source::SourceScanner,
         mut first: usize,
+        workers: &mut tokio::task::JoinSet<Result<Option<Vec<usize>>, AppError>>,
+        peers: Arc<PeerStore>,
+        cooldown: Arc<AtomicI64>,
     ) -> AppResult<usize> {
+        let mut file_tx = None;
+        let mut path_batch_size = crate::tuning::SEND_WORKER_BUDGET;
+        let prefer_tcp = crate::tuning::small_file_prefers_tcp(control.link_speed_bps);
+        if state.send_data && task.scan_progress_count > task.scan_progress_directories {
+            let active_sends = crate::tuning::MAX_ACTIVE_SENDS
+                .saturating_sub(self.scheduler.available_permits())
+                .max(1);
+            let file_count = task
+                .scan_progress_count
+                .saturating_sub(task.scan_progress_directories)
+                .max(1);
+            let concurrency = (crate::tuning::SEND_WORKER_BUDGET / active_sends)
+                .clamp(1, crate::tuning::SEND_WORKER_BUDGET)
+                .min(file_count);
+            path_batch_size = concurrency;
+            // 只允许至多一个 worker 批次的条目排队，避免扫描器领先太多，
+            // 在机械盘上提前读取大量尚未发送文件的元数据。
+            let (tx, rx) = tokio::sync::mpsc::channel::<StreamingFile>(concurrency);
+            let rx = Arc::new(Mutex::new(rx));
+            for _ in 0..concurrency {
+                let service = self.clone();
+                let peers = peers.clone();
+                let task = task.clone();
+                let cooldown = cooldown.clone();
+                let prefer_tcp = prefer_tcp;
+                let rx = rx.clone();
+                workers.spawn(async move {
+                    let mut channel = service
+                        .channel_with_options(&peers, &task, &cooldown, true, prefer_tcp)
+                        .await?;
+                    loop {
+                        if !service.wait_remote_resume(&task.id).await? {
+                            break;
+                        }
+                        let next = rx.lock().await.recv().await;
+                        let Some((file, first_chunk, entry)) = next else {
+                            break;
+                        };
+                        let sent = service
+                            .send_streaming_file_with_parallel_connections(
+                                &mut channel,
+                                &peers,
+                                &cooldown,
+                                &task,
+                                file,
+                                first_chunk,
+                                &entry,
+                            )
+                            .await;
+                        match sent {
+                            Ok(Some(files)) => return Ok(Some(files)),
+                            Ok(None) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    let _ = channel
+                        .request(&Request::Poll {
+                            id: task.wire_id.clone(),
+                        })
+                        .await?;
+                    Ok(None)
+                });
+            }
+            file_tx = Some(tx);
+        }
         loop {
             if ["paused", "remote_paused"].contains(&self.status_of(&task.id)?.as_str()) {
                 self.wait_remote_resume(&task.id).await?;
@@ -172,14 +201,14 @@ impl TransferService {
 
                 return Ok(first);
             }
-            let batch = tokio::task::spawn_blocking(move || {
-                let batch = scanner.next_batch(MANIFEST_BATCH)?;
-                Ok::<_, AppError>((scanner, batch))
+            let next = tokio::task::spawn_blocking(move || {
+                let entries = scanner.next_batch(path_batch_size)?;
+                Ok::<_, AppError>((scanner, entries))
             })
             .await
             .map_err(|e| AppError::Other(e.to_string()))??;
-            scanner = batch.0;
-            let page = batch.1;
+            scanner = next.0;
+            let page = next.1;
             if page.is_empty() {
                 break;
             }
@@ -188,14 +217,16 @@ impl TransferService {
                 .saturating_sub(first)
                 .min(page.len());
             if send_offset < page.len() {
+                let request = Request::ManifestChunk {
+                    id: task.wire_id.clone(),
+                    first: first + send_offset,
+                    entries: page[send_offset..]
+                        .iter()
+                        .map(super::model::wire_manifest_path)
+                        .collect(),
+                };
                 let requested = std::time::Instant::now();
-                let response = control
-                    .request(&Request::ManifestChunk {
-                        id: task.wire_id.clone(),
-                        first: first + send_offset,
-                        entries: page[send_offset..].to_vec(),
-                    })
-                    .await?;
+                let response = control.request(&request).await?;
                 let elapsed = requested.elapsed();
                 if elapsed >= crate::tuning::SLOW_REQUEST_WARN {
                     tracing::warn!(
@@ -204,14 +235,6 @@ impl TransferService {
                         entries = page.len() - send_offset,
                         elapsed_ms = elapsed.as_millis() as u64,
                         "Receiver is taking a long time to process manifest chunks"
-                    );
-                } else {
-                    tracing::info!(
-                        task = %task.wire_id,
-                        first = first + send_offset,
-                        entries = page.len() - send_offset,
-                        elapsed_ms = elapsed.as_millis() as u64,
-                        "Manifest chunk confirmed"
                     );
                 }
                 match response {
@@ -229,25 +252,35 @@ impl TransferService {
                     }
                 }
             }
+            let mut next_chunk = state.chunk_count;
             for (page_offset, entry) in page.iter().enumerate() {
+                let file_index = first + page_offset;
+                let first_chunk = next_chunk;
                 state.digest.update(entry);
                 state.total_size = state.total_size.saturating_add(entry.size);
                 state.directories += usize::from(entry.directory);
                 if !entry.directory && entry.size > 0 {
-                    if state.send_data {
-                        state
-                            .pending_files
-                            .push_back((first + page_offset, state.chunk_count));
+                    next_chunk += entry.size.div_ceil(task.chunk_size) as usize;
+                }
+                if state.send_data
+                    && !entry.directory
+                    && ["accepted", "transferring"].contains(&self.status_of(&task.id)?.as_str())
+                {
+                    if let Some(tx) = &file_tx {
+                        tx.send((file_index, first_chunk, entry.clone()))
+                            .await
+                            .map_err(|_| {
+                                AppError::Other("Streaming send workers have stopped".into())
+                            })?;
                     }
-                    state.chunk_count += entry.size.div_ceil(task.chunk_size) as usize;
                 }
             }
+            state.chunk_count = next_chunk;
             state.entries.extend(page.iter().cloned());
             state.db_buffer.extend(page.iter().cloned());
             first += page.len();
             self.update_live_scan_progress(&task.id, first, state.directories)?;
-            // 扫满一个落库批次才写数据库：扫描/发送按 256 条小步推进，
-            // 数据库按 5000 条摊销事务；两者互不阻塞。
+            // 扫满一个落库批次才写数据库，避免逐条事务拖慢清单扫描。
             if state.db_buffer.len() >= MANIFEST_PAGE {
                 let start = state.db_buffer_start;
                 let buffered = std::mem::take(&mut state.db_buffer);
@@ -260,14 +293,6 @@ impl TransferService {
                     state.total_size,
                     state.chunk_count,
                 )?;
-                // 每 4 个落库批次（约 2 万条）写一条任务事件：界面能直接看出清单在推进。
-                if (first / MANIFEST_PAGE).is_multiple_of(4) || first <= MANIFEST_PAGE {
-                    self.edit(&task.id, |t| {
-                        t.event(format!(
-                            "Sending manifest in parts: {first} entries scanned"
-                        ))
-                    })?;
-                }
             }
             if ["paused", "remote_paused"].contains(&self.status_of(&task.id)?.as_str()) {
                 self.wait_remote_resume(&task.id).await?;
@@ -278,19 +303,21 @@ impl TransferService {
                 return Ok(first);
             }
             if state.send_data {
-                self.flush_scan_buffer(task, state, first)?;
-                if let Some(files) = self
-                    .send_streaming_ready_files(
-                        control,
-                        task,
-                        &state.entries,
-                        &mut state.pending_files,
-                        &mut state.sent_chunks,
-                    )
-                    .await?
-                {
-                    state.cache_restart = Some(files);
-                    return Ok(first);
+                while let Some(result) = workers.try_join_next() {
+                    match result.map_err(|e| AppError::Other(e.to_string()))? {
+                        Ok(Some(files)) => {
+                            state.pending_repairs = Some(files);
+                            workers.abort_all();
+                            while workers.join_next().await.is_some() {}
+                            return Ok(first);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            workers.abort_all();
+                            while workers.join_next().await.is_some() {}
+                            return Err(error);
+                        }
+                    }
                 }
             }
         }
@@ -308,6 +335,7 @@ impl TransferService {
                 state.chunk_count,
             )?;
         }
+        drop(file_tx);
         Ok(first)
     }
     pub fn start_task(self: &Arc<Self>, peers: Arc<PeerStore>, id: String) {
@@ -536,14 +564,29 @@ impl TransferService {
         cooldown: &AtomicI64,
         prefer_requested_address: bool,
     ) -> AppResult<Channel> {
+        self.channel_with_options(peers, task, cooldown, prefer_requested_address, false)
+            .await
+    }
+
+    async fn channel_with_options(
+        &self,
+        peers: &PeerStore,
+        task: &TaskRecord,
+        cooldown: &AtomicI64,
+        prefer_requested_address: bool,
+        prefer_tcp: bool,
+    ) -> AppResult<Channel> {
         let mut peer = peers.get(&task.peer_id)?;
         if prefer_requested_address {
             if let Some(address) = task.preferred_address.as_deref() {
-                peer.endpoints.sort_by_key(|endpoint| {
-                    !(endpoint.address == address
-                        || address.starts_with(&format!("{}:", endpoint.address))
-                        || address.starts_with(&format!("[{}]", endpoint.address)))
+                peer.endpoints.retain(|endpoint| {
+                    crate::network::peers::endpoint_matches_address(endpoint, address)
                 });
+                if peer.endpoints.is_empty() {
+                    return Err(AppError::NotFound(format!(
+                        "Requested peer address is no longer available: {address}"
+                    )));
+                }
             }
         }
         let mut last = "No usable Endpoint".to_string();
@@ -552,7 +595,7 @@ impl TransferService {
                 &self.app,
                 endpoint,
                 Some(&task.peer_id),
-                chrono::Utc::now().timestamp() < cooldown.load(Ordering::Relaxed),
+                prefer_tcp || chrono::Utc::now().timestamp() < cooldown.load(Ordering::Relaxed),
                 task.allow_public,
             )
             .await
@@ -623,10 +666,16 @@ impl TransferService {
     /// 补齐未完成的清单扫描（恢复/重试路径）。
     ///
     /// Offer 返回 `Ready` 才会走上面的流式扫描；接收端已经存在同名任务时返回
-    /// 的是状态帧，扫描阶段被跳过，`scan_complete` 会一直是 false：小任务表现为
-    /// "数据都传完了还显示正在扫描"，大目录则永远发不完剩余清单。这里按持久化
-    /// 游标继续扫描、补发分片，最后发 `ManifestDone` 并落 `scan_complete`。
-    async fn complete_source_scan(&self, control: &mut Channel, id: &str) -> AppResult<()> {
+    /// 的是状态帧，扫描阶段被跳过，`scan_complete` 会一直是 false；小任务可能在
+    /// 数据已传完后仍缺少最终清单摘要，大目录则无法结束清单。这里按持久化游标
+    /// 继续读取剩余元数据，最后发送 `ManifestDone` 并落 `scan_complete`。
+    async fn complete_source_scan(
+        self: &Arc<Self>,
+        control: &mut Channel,
+        id: &str,
+        peers: Arc<PeerStore>,
+        cooldown: Arc<AtomicI64>,
+    ) -> AppResult<()> {
         let task = self.record(id)?;
         if task.manifest.entries.is_empty() && task.sources.is_empty() {
             return Ok(());
@@ -664,18 +713,26 @@ impl TransferService {
             resume_manifest_at: cursor,
             send_data: false,
             entries: Vec::new(),
-            pending_files: VecDeque::new(),
-            sent_chunks: BTreeSet::new(),
             chunk_count,
             total_size,
             directories,
             digest: ManifestDigest::new(),
             db_buffer: Vec::new(),
             db_buffer_start: cursor,
-            cache_restart: None,
+            pending_repairs: None,
         };
+        let mut workers = tokio::task::JoinSet::new();
         let _ = self
-            .stream_scan(control, &task, &mut stream, scanner, cursor)
+            .stream_scan(
+                control,
+                &task,
+                &mut stream,
+                scanner,
+                cursor,
+                &mut workers,
+                peers,
+                cooldown,
+            )
             .await?;
         if self.stopped(id)? {
             return Ok(());
@@ -691,12 +748,6 @@ impl TransferService {
             total = complete.total_size,
             "Manifest scan completed with repaired entries"
         );
-        self.edit(id, |t| {
-            t.event(format!(
-                "Manifest scan complete: {} files · {} folders",
-                t.file_count, t.directory_count
-            ))
-        })?;
         // 结束帧的响应由调用方的 Poll 统一处理；这里只把错误向上抛。
         let _ = control
             .request(&Request::ManifestDone {
@@ -708,156 +759,339 @@ impl TransferService {
             .await?;
         Ok(())
     }
-    async fn send_streaming_ready_files(
+    async fn next_streaming_payload(
         &self,
-        control: &mut Channel,
         task: &TaskRecord,
-        entries: &[super::model::FileEntry],
-        pending: &mut VecDeque<(usize, usize)>,
-        sent: &mut BTreeSet<usize>,
+        file: usize,
+        first_chunk: usize,
+        entry: &super::model::FileEntry,
+        next_local: &mut usize,
+        end_local: usize,
+    ) -> AppResult<Option<StreamingPayload>> {
+        let chunk_count = entry.size.div_ceil(task.chunk_size) as usize;
+        while *next_local < end_local.min(chunk_count) {
+            let local_index = *next_local;
+            *next_local += 1;
+            let index = first_chunk + local_index;
+            if self.is_completed(&task.id, index) {
+                continue;
+            }
+            let offset = local_index as u64 * task.chunk_size;
+            let length = task.chunk_size.min(entry.size - offset) as usize;
+            let bytes = match self
+                .read_chunk_entry(task, file, entry, offset, length)
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(error) => return Err(error),
+            };
+            let sha256 = task
+                .verify_hash
+                .then(|| format!("{:x}", Sha256::digest(&bytes)));
+            return Ok(Some((index, offset, bytes, sha256)));
+        }
+        Ok(None)
+    }
+
+    async fn write_streaming_payload(
+        channel: &mut Channel,
+        task: &TaskRecord,
+        file: usize,
+        payload: &StreamingPayload,
+    ) -> AppResult<()> {
+        let (index, offset, bytes, sha256) = payload;
+        channel
+            .write_chunk(
+                &Request::Chunk {
+                    id: task.wire_id.clone(),
+                    index: *index,
+                    file,
+                    offset: *offset,
+                    length: bytes.len(),
+                    sha256: sha256.clone(),
+                },
+                bytes,
+            )
+            .await
+    }
+
+    async fn send_streaming_file_with_parallel_connections(
+        self: &Arc<Self>,
+        channel: &mut Channel,
+        peers: &PeerStore,
+        cooldown: &AtomicI64,
+        task: &TaskRecord,
+        file: usize,
+        first_chunk: usize,
+        entry: &super::model::FileEntry,
     ) -> AppResult<Option<Vec<usize>>> {
-        let state = control
+        let chunk_count = entry.size.div_ceil(task.chunk_size) as usize;
+        let large_single_file = task.file_count == 1
+            && entry.size >= crate::tuning::LARGE_FILE_THRESHOLD
+            && chunk_count >= 2;
+        if large_single_file
+            && channel.kind == "quic"
+            && crate::tuning::large_file_prefers_tcp(channel.link_speed_bps)
+        {
+            let link_speed_bps = channel.link_speed_bps;
+            match self
+                .channel_with_options(peers, task, cooldown, true, true)
+                .await
+            {
+                Ok(tcp_channel) => {
+                    *channel = tcp_channel;
+                    tracing::info!(
+                        task = %task.id,
+                        file,
+                        link_speed_bps = ?link_speed_bps,
+                        "Using TCP for a multi-gigabit route because prior QUIC runs did not fill the link"
+                    );
+                    return self
+                        .send_parallel_connections_on_channel(
+                            channel,
+                            peers,
+                            cooldown,
+                            task,
+                            file,
+                            first_chunk,
+                            entry,
+                        )
+                        .await;
+                }
+                Err(error) => tracing::warn!(
+                    task = %task.id,
+                    file,
+                    %error,
+                    "TCP could not be established on a multi-gigabit route; continuing over the existing QUIC channel"
+                ),
+            }
+        }
+        self.send_parallel_connections_on_channel(
+            channel,
+            peers,
+            cooldown,
+            task,
+            file,
+            first_chunk,
+            entry,
+        )
+        .await
+    }
+
+    async fn send_parallel_connections_on_channel(
+        self: &Arc<Self>,
+        channel: &mut Channel,
+        peers: &PeerStore,
+        cooldown: &AtomicI64,
+        task: &TaskRecord,
+        file: usize,
+        first_chunk: usize,
+        entry: &super::model::FileEntry,
+    ) -> AppResult<Option<Vec<usize>>> {
+        let chunk_count = entry.size.div_ceil(task.chunk_size) as usize;
+        let large_single_file = task.file_count == 1
+            && entry.size >= crate::tuning::LARGE_FILE_THRESHOLD
+            && chunk_count >= 2;
+        let transport = channel.kind;
+        if (transport != "quic" && transport != "tcp") || !large_single_file {
+            return self
+                .send_streaming_file(channel, task, file, first_chunk, entry)
+                .await;
+        }
+        let link_speed_bps = channel.link_speed_bps;
+        let connection_count = crate::tuning::large_file_connections(link_speed_bps);
+        if chunk_count < connection_count * 2 {
+            return self
+                .send_streaming_file(channel, task, file, first_chunk, entry)
+                .await;
+        }
+
+        // Poll switches the receiver to persistent framing before the data lanes
+        // take over. FileEnd and the worker's final Poll reuse this connection.
+        channel
             .request(&Request::Poll {
                 id: task.wire_id.clone(),
             })
             .await?;
-        let (status, completed) = match state {
-            Response::State {
-                status, completed, ..
-            } => (status, completed),
-            _ => {
-                return Err(AppError::Other(
-                    "Receiver did not return the manifest scan status".into(),
-                ))
-            }
-        };
-        if ["waiting", "accepted", "transferring"].contains(&status.as_str()) {
-            self.edit(&task.id, |record| {
-                if [
-                    "queued",
-                    "connecting",
-                    "waiting",
-                    "accepted",
-                    "transferring",
-                ]
-                .contains(&record.status.as_str())
-                {
-                    record.status = status.clone();
+        let mut channels = Vec::with_capacity(connection_count);
+        for _ in 0..connection_count {
+            let prefer_tcp = transport == "tcp";
+            match self
+                .channel_with_options(peers, task, cooldown, true, prefer_tcp)
+                .await
+            {
+                Ok(extra) if extra.kind == transport => channels.push(extra),
+                Ok(_) => {
+                    tracing::warn!(task = %task.id, file, transport, "Parallel connection negotiated a different transport; using the existing single connection");
+                    return self
+                        .send_streaming_file(channel, task, file, first_chunk, entry)
+                        .await;
                 }
-            })?;
+                Err(error) => {
+                    tracing::warn!(task = %task.id, file, transport, %error, "Could not open parallel data connections; using the existing single connection");
+                    return self
+                        .send_streaming_file(channel, task, file, first_chunk, entry)
+                        .await;
+                }
+            }
         }
-        if !["accepted", "transferring"].contains(&status.as_str()) {
-            if ["cancelled", "rejected"].contains(&status.as_str()) {
-                self.edit(&task.id, |record| record.status = status)?;
-            }
-            return Ok(None);
-        }
-        let remote_completed = completed.iter().collect::<BTreeSet<_>>();
-        // 每轮只占用有限的几秒发送"已扫描到"的文件数据：清单扫描优先推进，
-        // 其余数据交给扫描结束后的工作线程并发发送。否则大目录里扫描会被
-        // 数据发送饿死（几万文件时表现为永远停在"正在扫描"）。
-        // 边扫边传是刻意设计：数据发送不向扫描让路（真实场景是 1TB/20 万文件，
-        // 扫描本来就要十几分钟）。这里只限制"单个文件独占时间片"，避免一个
-        // 大文件把清单扫描一直堵到它传完。
-        let deadline = std::time::Instant::now() + crate::tuning::SEND_DATA_SLICE;
-        let mut handled = 0usize;
-        let mut sent_chunks_now = 0usize;
-        while let Some((file_index, first_chunk)) = pending.pop_front() {
-            if handled > 0 && std::time::Instant::now() >= deadline {
-                pending.push_front((file_index, first_chunk));
-                break;
-            }
-            if ["paused", "remote_paused"].contains(&self.status_of(&task.id)?.as_str()) {
-                self.wait_remote_resume(&task.id).await?;
-            }
-            if self.stopped(&task.id)? {
-                pending.push_front((file_index, first_chunk));
 
-                return Ok(None);
-            }
-            let Some(entry) = entries.get(file_index) else {
-                return Err(AppError::Conflict(
-                    "File indices in the scan are not contiguous".into(),
-                ));
-            };
-            if entry.directory || entry.size == 0 {
-                continue;
-            }
-            if let Some(files) = self.prepare_remote_file(control, task, file_index).await? {
-                return Ok(Some(files));
-            }
-            handled += 1;
-            let chunk_count = entry.size.div_ceil(task.chunk_size) as usize;
-            let mut truncated = false;
-            for local_index in 0..chunk_count {
-                // 单个大文件不能在时间片里独占：到点把该文件退回队首，
-                // 已发送的块在下一轮会被 sent 去重跳过。否则一个 10 GB 文件
-                // 会把清单扫描一直堵到它传完。
-                if sent_chunks_now > 0 && std::time::Instant::now() >= deadline {
-                    pending.push_front((file_index, first_chunk));
-                    truncated = true;
-                    break;
-                }
-                if ["paused", "remote_paused"].contains(&self.status_of(&task.id)?.as_str()) {
-                    self.wait_remote_resume(&task.id).await?;
-                }
-                if self.stopped(&task.id)? {
-                    pending.push_front((file_index, first_chunk));
-
-                    return Ok(None);
-                }
-                let index = first_chunk + local_index;
-                if sent.contains(&index) || remote_completed.contains(&index) {
+        tracing::info!(
+            task = %task.id,
+            file,
+            transport,
+            connections = connection_count,
+            link_speed_bps = ?link_speed_bps,
+            chunk_count,
+            "Selected large-file parallelism from the route link speed"
+        );
+        let wave_window = crate::tuning::LARGE_FILE_CONNECTION_WINDOW.max(connection_count);
+        let lane_window = (wave_window / connection_count).max(1);
+        let mut channels = channels.into_iter().map(Some).collect::<Vec<_>>();
+        // Advance in bounded waves. Each connection gets one contiguous slice
+        // of the wave, so the receiver never buffers an unbounded gap while
+        // later ranges outrun the first range.
+        for wave_start in (0..chunk_count).step_by(wave_window) {
+            let mut workers = tokio::task::JoinSet::new();
+            for lane in 0..connection_count {
+                let start = wave_start + lane * lane_window;
+                let end = (start + lane_window).min(chunk_count);
+                if start >= end {
                     continue;
                 }
-                let offset = local_index as u64 * task.chunk_size;
-                let length = task.chunk_size.min(entry.size - offset) as usize;
-                let bytes = match self
-                    .read_chunk_entry(&task, file_index, entry, offset, length)
-                    .await
-                {
-                    Ok(bytes) => bytes,
+                let mut lane_channel = channels[lane]
+                    .take()
+                    .expect("parallel data lane retains its channel between waves");
+                let service = Arc::clone(self);
+                let task = task.clone();
+                let entry = entry.clone();
+                workers.spawn(async move {
+                    let result = service
+                        .send_streaming_file_range(
+                            &mut lane_channel,
+                            &task,
+                            file,
+                            first_chunk,
+                            &entry,
+                            start,
+                            end,
+                            lane_window,
+                        )
+                        .await;
+                    (lane, lane_channel, result)
+                });
+            }
+            while let Some(result) = workers.join_next().await {
+                let (lane, lane_channel, result) = match result {
+                    Ok(value) => value,
                     Err(error) => {
-                        return Err(self
-                            .source_read_failed(control, task, file_index, error)
-                            .await)
+                        workers.abort_all();
+                        while workers.join_next().await.is_some() {}
+                        return Err(AppError::Other(error.to_string()));
                     }
                 };
-                let sha256 = task
-                    .verify_hash
-                    .then(|| format!("{:x}", Sha256::digest(&bytes)));
+                channels[lane] = Some(lane_channel);
+                match result {
+                    Ok(Some(files)) => {
+                        workers.abort_all();
+                        while workers.join_next().await.is_some() {}
+                        return Ok(Some(files));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        workers.abort_all();
+                        while workers.join_next().await.is_some() {}
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        if !self.wait_remote_resume(&task.id).await? {
+            return Ok(None);
+        }
+        channel
+            .notify(&Request::FileEnd {
+                id: task.wire_id.clone(),
+                file,
+            })
+            .await?;
+        Ok(None)
+    }
+
+    async fn send_streaming_file(
+        self: &Arc<Self>,
+        channel: &mut Channel,
+        task: &TaskRecord,
+        file: usize,
+        first_chunk: usize,
+        entry: &super::model::FileEntry,
+    ) -> AppResult<Option<Vec<usize>>> {
+        let chunk_count = entry.size.div_ceil(task.chunk_size) as usize;
+        let result = self
+            .send_streaming_file_range(
+                channel,
+                task,
+                file,
+                first_chunk,
+                entry,
+                0,
+                chunk_count,
+                crate::tuning::SEND_CHUNK_WINDOW,
+            )
+            .await?;
+        if result.is_some() || !self.wait_remote_resume(&task.id).await? {
+            return Ok(result);
+        }
+        channel
+            .notify(&Request::FileEnd {
+                id: task.wire_id.clone(),
+                file,
+            })
+            .await?;
+        Ok(None)
+    }
+
+    async fn send_streaming_file_range(
+        self: &Arc<Self>,
+        channel: &mut Channel,
+        task: &TaskRecord,
+        file: usize,
+        first_chunk: usize,
+        entry: &super::model::FileEntry,
+        start_local: usize,
+        end_local: usize,
+        chunk_window: usize,
+    ) -> AppResult<Option<Vec<usize>>> {
+        if self.is_skipped(&task.id, file) {
+            return Ok(None);
+        }
+
+        // Most small files fit in one chunk. A per-file prefetch task and its
+        // channel cannot overlap any I/O in that case, so read and send the
+        // single payload directly on the existing worker instead.
+        if entry.size > 0 && entry.size <= task.chunk_size && start_local == 0 {
+            let mut next_local = 0;
+            if let Some(payload) = self
+                .next_streaming_payload(task, file, first_chunk, entry, &mut next_local, end_local)
+                .await?
+            {
                 loop {
-                    match control
-                        .chunk(
-                            &Request::VersionedChunk {
-                                id: task.wire_id.clone(),
-                                index,
-                                file_version: super::model::file_version(file_index, entry),
-                                length: bytes.len(),
-                                sha256: sha256.clone(),
-                            },
-                            &bytes,
-                        )
-                        .await?
-                    {
-                        Response::Repair { files } => return Ok(Some(files)),
+                    if !self.wait_remote_resume(&task.id).await? {
+                        return Ok(None);
+                    }
+                    Self::write_streaming_payload(channel, task, file, &payload).await?;
+                    match channel.response().await? {
                         Response::Ack => {
-                            self.mark_chunk_done(&task.id, index, bytes.len() as u64)?;
-                            sent.insert(index);
-                            sent_chunks_now += 1;
-                            // 数据一开始流动就把状态从"正在连接"切到"传输中"，
-                            // 否则界面会在整个清单/数据阶段一直显示正在连接。
-                            if sent_chunks_now == 1 {
-                                self.edit(&task.id, |record| {
-                                    if ["queued", "connecting", "waiting"]
-                                        .contains(&record.status.as_str())
-                                    {
-                                        record.status = "transferring".into();
-                                        record.event("File data transfer started");
-                                    }
-                                })?;
+                            if self.mark_sent_chunk_in_memory(
+                                &task.id,
+                                payload.0,
+                                payload.2.len() as u64,
+                            )? {
+                                self.persist_sent_chunks(&task.id, &[payload.0])?;
                             }
+                            break;
                         }
+                        Response::Repair { files } => return Ok(Some(files)),
                         Response::State {
                             status, revision, ..
                         } if ["paused", "remote_paused"].contains(&status.as_str()) => {
@@ -870,10 +1104,6 @@ impl TransferService {
                                 )
                                 .await?;
                             }
-                            if !self.wait_remote_resume(&task.id).await? {
-                                return Ok(None);
-                            }
-                            continue;
                         }
                         Response::State { status, .. }
                             if ["cancelled", "rejected"].contains(&status.as_str()) =>
@@ -883,17 +1113,255 @@ impl TransferService {
                         }
                         _ => {
                             return Err(AppError::Other(
-                                "Unexpected response while waiting for the receiver".into(),
-                            ))
+                                "Unexpected response while sending a file".into(),
+                            ));
                         }
                     }
-                    break;
                 }
             }
-            if truncated {
-                break;
+            if !self.wait_remote_resume(&task.id).await? {
+                return Ok(None);
+            }
+            channel
+                .notify(&Request::FileEnd {
+                    id: task.wire_id.clone(),
+                    file,
+                })
+                .await?;
+            return Ok(None);
+        }
+
+        let mut retries = VecDeque::<StreamingPayload>::new();
+        let mut window_started = std::time::Instant::now();
+        let mut window_bytes = 0u64;
+        let mut window_chunks = 0usize;
+        let mut prefetch_wait = std::time::Duration::ZERO;
+        let mut network_write = std::time::Duration::ZERO;
+        let mut response_wait = std::time::Duration::ZERO;
+        let mut pending_ack_checkpoints = Vec::with_capacity(64);
+        // Read-ahead runs independently from the network loop. The queue is
+        // deliberately small: it overlaps sequential disk reads with TCP/TLS
+        // writes without buffering a substantial fraction of a large file.
+        let (payload_tx, mut payload_rx) =
+            tokio::sync::mpsc::channel::<AppResult<StreamingPayload>>(4);
+        let mut prefetch = tokio::task::JoinSet::new();
+        let service = Arc::clone(self);
+        let task_for_read = task.clone();
+        let entry_for_read = entry.clone();
+        prefetch.spawn(async move {
+            let mut next_local = start_local;
+            loop {
+                let payload = match service
+                    .next_streaming_payload(
+                        &task_for_read,
+                        file,
+                        first_chunk,
+                        &entry_for_read,
+                        &mut next_local,
+                        end_local,
+                    )
+                    .await
+                {
+                    Ok(Some(payload)) => payload,
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = payload_tx.send(Err(error)).await;
+                        break;
+                    }
+                };
+                if payload_tx.send(Ok(payload)).await.is_err() {
+                    return Ok::<(), AppError>(());
+                }
+            }
+            Ok::<(), AppError>(())
+        });
+        loop {
+            if !self.wait_remote_resume(&task.id).await? {
+                prefetch.abort_all();
+                return Ok(None);
+            }
+            let mut inflight = VecDeque::with_capacity(crate::tuning::SEND_CHUNK_WINDOW);
+            while inflight.len() < chunk_window {
+                let payload = if let Some(retry) = retries.pop_front() {
+                    Some(retry)
+                } else {
+                    let waiting = std::time::Instant::now();
+                    match payload_rx.recv().await {
+                        Some(Ok(payload)) => {
+                            prefetch_wait += waiting.elapsed();
+                            Some(payload)
+                        }
+                        Some(Err(error)) => {
+                            prefetch_wait += waiting.elapsed();
+                            return Err(self.source_read_failed(channel, task, file, error).await);
+                        }
+                        None => {
+                            prefetch_wait += waiting.elapsed();
+                            None
+                        }
+                    }
+                };
+                let Some(payload) = payload else {
+                    break;
+                };
+                let writing = std::time::Instant::now();
+                Self::write_streaming_payload(channel, task, file, &payload).await?;
+                network_write += writing.elapsed();
+                inflight.push_back(payload);
+            }
+            if inflight.is_empty() {
+                if payload_rx.is_closed() && retries.is_empty() {
+                    break;
+                }
+                continue;
+            }
+
+            // Keep a bounded sliding window in flight: after each ACK, replenish
+            // one chunk immediately instead of waiting for the slowest ACK in a batch.
+            let mut retry_batch = Vec::new();
+            let mut repair = None;
+            let mut cancelled = false;
+            let mut stop_refilling = false;
+            while let Some(payload) = inflight.pop_front() {
+                let waiting = std::time::Instant::now();
+                let response = channel.response().await?;
+                response_wait += waiting.elapsed();
+                let index = payload.0;
+                match response {
+                    Response::Repair { files } => {
+                        repair = Some(files);
+                        stop_refilling = true;
+                    }
+                    Response::Ack => {
+                        if self.mark_sent_chunk_in_memory(
+                            &task.id,
+                            index,
+                            payload.2.len() as u64,
+                        )? {
+                            pending_ack_checkpoints.push(index);
+                        }
+                        window_bytes = window_bytes.saturating_add(payload.2.len() as u64);
+                        window_chunks += 1;
+                    }
+                    Response::State {
+                        status, revision, ..
+                    } if ["paused", "remote_paused"].contains(&status.as_str()) => {
+                        if status == "paused" {
+                            self.apply_remote_state(
+                                &task.peer_id,
+                                &task.wire_id,
+                                revision,
+                                "paused",
+                            )
+                            .await?;
+                        }
+                        retry_batch.push(payload);
+                        stop_refilling = true;
+                    }
+                    Response::State { status, .. }
+                        if ["cancelled", "rejected"].contains(&status.as_str()) =>
+                    {
+                        self.edit(&task.id, |record| record.status = status)?;
+                        cancelled = true;
+                        stop_refilling = true;
+                    }
+                    _ => {
+                        return Err(AppError::Other(
+                            "Unexpected response while sending a file".into(),
+                        ))
+                    }
+                }
+                if window_chunks >= 64 {
+                    self.persist_sent_chunks(&task.id, &pending_ack_checkpoints)?;
+                    pending_ack_checkpoints.clear();
+                    tracing::info!(
+                        task = %task.id,
+                        file,
+                        bytes = window_bytes,
+                        elapsed_ms = window_started.elapsed().as_millis() as u64,
+                        prefetch_wait_ms = prefetch_wait.as_millis() as u64,
+                        network_write_ms = network_write.as_millis() as u64,
+                        response_wait_ms = response_wait.as_millis() as u64,
+                        "Large-file transfer timing"
+                    );
+                    window_started = std::time::Instant::now();
+                    window_bytes = 0;
+                    window_chunks = 0;
+                    prefetch_wait = std::time::Duration::ZERO;
+                    network_write = std::time::Duration::ZERO;
+                    response_wait = std::time::Duration::ZERO;
+                }
+                if !stop_refilling {
+                    let next = if let Some(retry) = retries.pop_front() {
+                        Some(retry)
+                    } else {
+                        let waiting = std::time::Instant::now();
+                        match payload_rx.recv().await {
+                            Some(Ok(payload)) => {
+                                prefetch_wait += waiting.elapsed();
+                                Some(payload)
+                            }
+                            Some(Err(error)) => {
+                                prefetch_wait += waiting.elapsed();
+                                return Err(self
+                                    .source_read_failed(channel, task, file, error)
+                                    .await);
+                            }
+                            None => {
+                                prefetch_wait += waiting.elapsed();
+                                None
+                            }
+                        }
+                    };
+                    if let Some(next) = next {
+                        let writing = std::time::Instant::now();
+                        Self::write_streaming_payload(channel, task, file, &next).await?;
+                        network_write += writing.elapsed();
+                        inflight.push_back(next);
+                    }
+                }
+            }
+            self.persist_sent_chunks(&task.id, &pending_ack_checkpoints)?;
+            pending_ack_checkpoints.clear();
+            if let Some(files) = repair {
+                prefetch.abort_all();
+                return Ok(Some(files));
+            }
+            if cancelled {
+                prefetch.abort_all();
+                return Ok(None);
+            }
+            if !retry_batch.is_empty() {
+                if !self.wait_remote_resume(&task.id).await? {
+                    prefetch.abort_all();
+                    return Ok(None);
+                }
+                for retry in retry_batch.into_iter().rev() {
+                    retries.push_front(retry);
+                }
             }
         }
+        if !self.wait_remote_resume(&task.id).await? {
+            prefetch.abort_all();
+            return Ok(None);
+        }
+        if window_chunks > 0 {
+            tracing::info!(
+                task = %task.id,
+                file,
+                bytes = window_bytes,
+                elapsed_ms = window_started.elapsed().as_millis() as u64,
+                prefetch_wait_ms = prefetch_wait.as_millis() as u64,
+                network_write_ms = network_write.as_millis() as u64,
+                response_wait_ms = response_wait.as_millis() as u64,
+                "Large-file transfer timing"
+            );
+        }
+        self.persist_sent_chunks(&task.id, &pending_ack_checkpoints)?;
+        if let Some(stats) = channel.quic_connection_stats() {
+            tracing::info!(task = %task.id, file, ?stats, "QUIC connection statistics after file payload");
+        }
+        prefetch.abort_all();
         Ok(None)
     }
     async fn wait_remote_resume(&self, id: &str) -> AppResult<bool> {
@@ -927,6 +1395,14 @@ impl TransferService {
             t.error = None;
         })?;
         let mut control = self.channel(&peers, &task, &cooldown, true).await?;
+        let prefer_tcp_for_files = crate::tuning::small_file_prefers_tcp(control.link_speed_bps);
+        if prefer_tcp_for_files {
+            tracing::info!(
+                task = %task.wire_id,
+                link_speed_bps = ?control.link_speed_bps,
+                "Using TCP data channels for small files on a multi-gigabit route"
+            );
+        }
         if let Some(issue) = task
             .source_issue
             .clone()
@@ -937,21 +1413,6 @@ impl TransferService {
             let meta = std::fs::metadata(path)?;
             entry.size = meta.len();
             entry.modified_ms = source::modified(&meta);
-            match control
-                .request(&Request::ReplaceFile {
-                    id: task.wire_id.clone(),
-                    file: issue.file,
-                    entry: entry.clone(),
-                })
-                .await?
-            {
-                Response::Ack => {}
-                _ => {
-                    return Err(AppError::Conflict(
-                        "Receiver did not acknowledge the replacement file manifest".into(),
-                    ))
-                }
-            }
             self.replace_file_entry(id, issue.file, entry)?;
             task = self.record(id)?;
         }
@@ -959,9 +1420,10 @@ impl TransferService {
         // 先用摘要 + 指纹建立接收任务：重复 Offer 返回当前状态，`Ready` 表示需继续发分片清单。
         let mut offer_summary = task.manifest.offer_summary();
         offer_summary.streaming = true;
-        offer_summary.file_count = 0;
-        offer_summary.directory_count = 0;
-        offer_summary.total_size = 0;
+        // 首次扫描的汇总只用于接收端进度展示；逐文件清单仍只发送路径。
+        offer_summary.file_count = task.scan_progress_count.max(task.file_count);
+        offer_summary.directory_count = task.scan_progress_directories.max(task.directory_count);
+        offer_summary.total_size = task.total_size;
         offer_summary.chunk_count = 0;
         offer_summary.digest.clear();
         offer_summary.top_level_fingerprint = task.top_level_fingerprint.clone();
@@ -1019,62 +1481,6 @@ impl TransferService {
                 0,
             ));
         }
-        if let Response::RecoveryFiles { epoch, files } = control
-            .request(&Request::RecoveryProbe {
-                id: task.wire_id.clone(),
-                epoch: task.recovery_epoch,
-            })
-            .await?
-        {
-            let mut repair = Vec::new();
-            for (file, remote_hash) in files {
-                let entry = task.manifest.entries.get(file).ok_or_else(|| {
-                    AppError::BadRequest("Invalid file index in recovery response".into())
-                })?;
-                let path = source::source_path_from_roots(&task.sources, &entry.path)?;
-                let meta = match std::fs::metadata(&path) {
-                    Ok(meta) => meta,
-                    Err(e) => {
-                        return Err(self
-                            .source_read_failed(&mut control, &task, file, e.into())
-                            .await)
-                    }
-                };
-                if meta.len() != entry.size || source::modified(&meta) != entry.modified_ms {
-                    return Err(self
-                        .source_read_failed(
-                            &mut control,
-                            &task,
-                            file,
-                            AppError::Conflict(
-                                "Source file changed since the manifest was created".into(),
-                            ),
-                        )
-                        .await);
-                }
-                let hash = tokio::task::spawn_blocking(move || super::recovery::hash_file(&path))
-                    .await
-                    .map_err(|e| AppError::Other(e.to_string()))??;
-                if remote_hash.as_ref() != Some(&hash) {
-                    repair.push(file);
-                }
-            }
-            if !matches!(
-                control
-                    .request(&Request::RecoveryAck {
-                        id: task.wire_id.clone(),
-                        epoch,
-                        repair
-                    })
-                    .await?,
-                Response::Ack
-            ) {
-                return Err(AppError::Conflict(
-                    "Receiver did not acknowledge the recovery response".into(),
-                ));
-            }
-        }
-
         let mut resume_manifest_at = 0usize;
         state = match state {
             Response::ManifestResume { next_index } => {
@@ -1083,27 +1489,25 @@ impl TransferService {
             }
             other => other,
         };
-        // 任务事件直接显示在任务详情里：不翻日志也能看出停在哪一步。
-        self.edit(id, |t| {
-            t.event(match &state {
-                Response::Ready => "The receiver is ready. Scanning and sending the manifest in parts",
-                _ => "The receiver already has this task. Synchronizing status before completing the manifest",
-            })
-        })?;
+        if !matches!(&state, Response::Ready) {
+            self.edit(id, |t| {
+                t.event(
+                    "The receiver already has this task. Synchronizing status before completing the manifest",
+                )
+            })?;
+        }
+        let mut streaming_workers = tokio::task::JoinSet::new();
         if matches!(state, Response::Ready) {
             let mut entries = task.manifest.entries.clone();
             let mut digest = ManifestDigest::new();
             let mut total_size = 0u64;
             let mut directories = 0usize;
             let mut chunk_count = 0usize;
-            let mut pending_files = VecDeque::new();
-            let mut sent_chunks = BTreeSet::new();
-            for (file_index, entry) in entries.iter().enumerate() {
+            for entry in &entries {
                 digest.update(entry);
                 total_size = total_size.saturating_add(entry.size);
                 directories += usize::from(entry.directory);
                 if !entry.directory && entry.size > 0 {
-                    pending_files.push_back((file_index, chunk_count));
                     chunk_count += entry.size.div_ceil(task.chunk_size) as usize;
                 }
             }
@@ -1119,7 +1523,7 @@ impl TransferService {
                     .request(&Request::ManifestChunk {
                         id: task.wire_id.clone(),
                         first,
-                        entries: page.to_vec(),
+                        entries: page.iter().map(super::model::wire_manifest_path).collect(),
                     })
                     .await?;
                 let elapsed = requested.elapsed();
@@ -1156,19 +1560,6 @@ impl TransferService {
                 }
             }
 
-            if let Some(files) = self
-                .send_streaming_ready_files(
-                    &mut control,
-                    &task,
-                    &entries,
-                    &mut pending_files,
-                    &mut sent_chunks,
-                )
-                .await?
-            {
-                self.queue_for_file_repair(id, &files)?;
-                return Ok(());
-            }
             if ["paused", "remote_paused"].contains(&self.status_of(id)?.as_str()) {
                 self.wait_remote_resume(id).await?;
             }
@@ -1193,26 +1584,33 @@ impl TransferService {
             })
             .await
             .map_err(|e| AppError::Other(e.to_string()))??;
-            tracing::info!(task = %task.wire_id, "Manifest phase: scanner is ready; starting batched scan");
+            tracing::info!(task = %task.wire_id, "Manifest phase: scanner is ready; reading metadata as files are sent");
             // 与"补齐剩余扫描"共用同一段循环：这里 send_data=true（边扫边传）。
             let mut stream = ScanStream {
                 resume_manifest_at,
                 send_data: true,
                 entries: std::mem::take(&mut entries),
-                pending_files: std::mem::take(&mut pending_files),
-                sent_chunks: std::mem::take(&mut sent_chunks),
                 chunk_count,
                 total_size,
                 directories,
                 digest,
                 db_buffer: Vec::new(),
                 db_buffer_start: roots_count,
-                cache_restart: None,
+                pending_repairs: None,
             };
             let first = self
-                .stream_scan(&mut control, &task, &mut stream, scanner, roots_count)
+                .stream_scan(
+                    &mut control,
+                    &task,
+                    &mut stream,
+                    scanner,
+                    roots_count,
+                    &mut streaming_workers,
+                    peers.clone(),
+                    cooldown.clone(),
+                )
                 .await?;
-            if let Some(files) = stream.cache_restart {
+            if let Some(files) = stream.pending_repairs {
                 self.queue_for_file_repair(id, &files)?;
                 return Ok(());
             }
@@ -1231,12 +1629,6 @@ impl TransferService {
             drop(manifest);
             tracing::info!(task = %task.wire_id, entries = first, "Manifest phase: scan ended; sending manifest end frame");
             self.finish_source_scan(id, final_digest)?;
-            self.edit(id, |t| {
-                t.event(format!(
-                    "Manifest scan complete: {} files · {} folders",
-                    t.file_count, t.directory_count
-                ))
-            })?;
             task = self.record(id)?;
             let final_file_count = task.manifest.entries.len();
             let final_total_size = task.manifest.total();
@@ -1249,6 +1641,48 @@ impl TransferService {
                 })
                 .await?;
         }
+        // The receiver may have restarted while the path manifest was still
+        // streaming. Its recovery map can then contain file indexes beyond
+        // the sender's currently persisted manifest. Resume and finish the
+        // manifest first so both sides validate recovery indexes against the
+        // same complete file list.
+        task = self.record(id)?;
+        if let Response::RecoveryFiles { epoch, files } = control
+            .request(&Request::RecoveryProbe {
+                id: task.wire_id.clone(),
+                epoch: task.recovery_epoch,
+            })
+            .await?
+        {
+            let mut repair = Vec::new();
+            for (file, remote_size) in files {
+                let entry = task.manifest.entries.get(file).ok_or_else(|| {
+                    AppError::BadRequest("Invalid file index in recovery response".into())
+                })?;
+                let manifest_size = entry.size.to_string();
+                if remote_size.as_deref() != Some(manifest_size.as_str()) {
+                    repair.push(file);
+                }
+            }
+            if !matches!(
+                control
+                    .request(&Request::RecoveryAck {
+                        id: task.wire_id.clone(),
+                        epoch,
+                        repair: repair.clone()
+                    })
+                    .await?,
+                Response::Ack
+            ) {
+                return Err(AppError::Conflict(
+                    "Receiver did not acknowledge the recovery response".into(),
+                ));
+            }
+            if !repair.is_empty() {
+                self.queue_for_file_repair(id, &repair)?;
+                return Ok(());
+            }
+        }
         loop {
             if !task.scan_complete
                 && matches!(
@@ -1257,7 +1691,8 @@ impl TransferService {
                         if ["accepted", "transferring", "completed"].contains(&status.as_str())
                 )
             {
-                self.complete_source_scan(&mut control, id).await?;
+                self.complete_source_scan(&mut control, id, peers.clone(), cooldown.clone())
+                    .await?;
                 task = self.record(id)?;
                 state = control
                     .request(&Request::Poll {
@@ -1283,6 +1718,32 @@ impl TransferService {
                 Response::State {
                     status, completed, ..
                 } if ["accepted", "transferring", "completed"].contains(&status.as_str()) => {
+                    if !streaming_workers.is_empty() && status != "completed" {
+                        self.edit(id, |record| {
+                            if ["queued", "connecting", "waiting"].contains(&record.status.as_str())
+                            {
+                                record.status = "transferring".into();
+                            }
+                        })?;
+                        while let Some(result) = streaming_workers.join_next().await {
+                            match result.map_err(|e| AppError::Other(e.to_string()))? {
+                                Ok(Some(files)) => {
+                                    self.queue_for_file_repair(id, &files)?;
+                                    return Ok(());
+                                }
+                                Ok(None) => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        self.flush_sent_chunks(id)?;
+                        task = self.record(id)?;
+                        state = control
+                            .request(&Request::Poll {
+                                id: task.wire_id.clone(),
+                            })
+                            .await?;
+                        continue;
+                    }
                     let count = task.manifest.chunk_count().max(task.chunk_count);
                     if let Some(last) = completed.max().filter(|last| *last >= count) {
                         return Err(AppError::BadRequest(format!(
@@ -1380,24 +1841,37 @@ impl TransferService {
             }
         }
         let chunks = task.manifest.chunks();
-        let pending = chunks
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !self.is_completed(id, *i))
-            .map(|(i, c)| (i, *c))
-            .collect::<VecDeque<_>>();
-        // 根据当前活跃发送任务数动态分配每个任务的 Chunk 工作协程数：
-        // 任务少时允许单任务使用多路连接；任务增多时减少单任务连接数，
-        // 避免每个任务都固定开 4 路而让总连接数膨胀。实际带宽仍由 QUIC/TCP
-        // 拥塞控制和两端 IO 能力共同决定，不设置僵硬的每任务带宽上限。
+        // 按清单顺序分组。同一文件的块按偏移发送，不需要缓存整文件或随机写盘。
+        let mut pending_by_file = BTreeMap::<usize, VecDeque<(usize, super::model::Chunk)>>::new();
+        let mut first_chunk_by_file = vec![0usize; task.manifest.entries.len()];
+        let mut next_chunk_index = 0usize;
+        for (file, entry) in task.manifest.entries.iter().enumerate() {
+            first_chunk_by_file[file] = next_chunk_index;
+            if !entry.directory {
+                pending_by_file.entry(file).or_default();
+                next_chunk_index =
+                    next_chunk_index.saturating_add(entry.size.div_ceil(task.chunk_size) as usize);
+            }
+        }
+        for (index, chunk) in chunks.iter().enumerate() {
+            if !self.is_completed(id, index) {
+                pending_by_file
+                    .entry(chunk.file)
+                    .or_default()
+                    .push_back((index, *chunk));
+            }
+        }
+        let pending = pending_by_file.into_iter().collect::<VecDeque<_>>();
+        // 文件之间并发传输，单个文件仍由一个 worker 按块偏移顺序发送。
+        // 将连接数随活动发送任务数分摊，避免多任务同时发送时压满会话上限。
         let active_sends = crate::tuning::MAX_ACTIVE_SENDS
             .saturating_sub(self.scheduler.available_permits())
             .max(1);
-        let per_task_workers = crate::tuning::MAX_ACTIVE_SENDS
-            .div_ceil(active_sends)
-            .clamp(1, 4);
-        let concurrency = pending.len().clamp(1, per_task_workers);
+        let per_task_workers = (crate::tuning::SEND_WORKER_BUDGET / active_sends)
+            .clamp(1, crate::tuning::SEND_WORKER_BUDGET);
+        let concurrency = pending.len().min(per_task_workers);
         let queue = Arc::new(Mutex::new(pending));
+        let first_chunk_by_file = Arc::new(first_chunk_by_file);
         let mut workers = tokio::task::JoinSet::new();
         for _ in 0..concurrency {
             let service = self.clone();
@@ -1405,100 +1879,48 @@ impl TransferService {
             let task = task.clone();
             let cooldown = cooldown.clone();
             let queue = queue.clone();
+            let first_chunk_by_file = first_chunk_by_file.clone();
+            let prefer_tcp = prefer_tcp_for_files;
             workers.spawn(async move {
-                let mut channel = service.channel(&peers, &task, &cooldown, false).await?;
-                let mut prepared_file = None;
+                let mut channel = service
+                    .channel_with_options(&peers, &task, &cooldown, true, prefer_tcp)
+                    .await?;
                 loop {
                     if !service.wait_remote_resume(&task.id).await? {
                         return Ok::<_, AppError>(None);
                     }
-                    let Some((index, chunk)) = queue.lock().await.pop_front() else {
+                    let Some((file, _file_chunks)) = queue.lock().await.pop_front() else {
                         break;
                     };
-                    if service.is_skipped(&task.id, chunk.file) {
+                    if service.is_skipped(&task.id, file) {
                         continue;
                     }
-                    if prepared_file != Some(chunk.file) {
-                        if let Some(files) = service
-                            .prepare_remote_file(&mut channel, &task, chunk.file)
-                            .await?
-                        {
-                            return Ok(Some(files));
-                        }
-                        prepared_file = Some(chunk.file);
-                    }
-                    let bytes = match service.read_chunk_cached(&task, chunk).await {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
-                            return Err(service
-                                .source_read_failed(&mut channel, &task, chunk.file, e)
-                                .await)
-                        }
-                    };
-                    let sha256 = task
-                        .manifest
-                        .verify_hash
-                        .then(|| format!("{:x}", Sha256::digest(&bytes)));
-                    loop {
-                        if !service.wait_remote_resume(&task.id).await? {
-                            return Ok(None);
-                        }
-                        match channel
-                            .chunk(
-                                &Request::VersionedChunk {
-                                    id: task.wire_id.clone(),
-                                    index,
-                                    file_version: super::model::file_version(
-                                        chunk.file,
-                                        &task.manifest.entries[chunk.file],
-                                    ),
-                                    length: bytes.len(),
-                                    sha256: sha256.clone(),
-                                },
-                                &bytes,
-                            )
-                            .await?
-                        {
-                            Response::Repair { files } => return Ok(Some(files)),
-                            Response::Ack => {
-                                service.mark_chunk_done(&task.id, index, bytes.len() as u64)?;
-                                break;
-                            }
-                            Response::State {
-                                status, revision, ..
-                            } if ["paused", "remote_paused"].contains(&status.as_str()) => {
-                                if status == "paused" {
-                                    service
-                                        .apply_remote_state(
-                                            &task.peer_id,
-                                            &task.wire_id,
-                                            revision,
-                                            "paused",
-                                        )
-                                        .await?;
-                                }
-                                if !service.wait_remote_resume(&task.id).await? {
-                                    return Ok(None);
-                                }
-                            }
-                            Response::State { status, .. } if status == "cancelled" => {
-                                service.edit(&task.id, |t| {
-                                    if t.status != "cancelled" {
-                                        t.status = "cancelled".into();
-                                        t.error = None;
-                                        t.event("The receiver cancelled the task");
-                                    }
-                                })?;
-                                return Ok(None);
-                            }
-                            _ => {
-                                return Err(AppError::Other(
-                                    "Receiver did not submit the chunk".into(),
-                                ))
-                            }
-                        }
+                    let entry = task.manifest.entries.get(file).ok_or_else(|| {
+                        AppError::Other("Manifest entry is missing during send".into())
+                    })?;
+                    let first_chunk = first_chunk_by_file.get(file).copied().ok_or_else(|| {
+                        AppError::Other("Manifest chunk offset is missing during send".into())
+                    })?;
+                    if let Some(files) = service
+                        .send_streaming_file_with_parallel_connections(
+                            &mut channel,
+                            &peers,
+                            &cooldown,
+                            &task,
+                            file,
+                            first_chunk,
+                            entry,
+                        )
+                        .await?
+                    {
+                        return Ok(Some(files));
                     }
                 }
+                let _ = channel
+                    .request(&Request::Poll {
+                        id: task.wire_id.clone(),
+                    })
+                    .await?;
                 Ok(None)
             });
         }
@@ -1519,6 +1941,7 @@ impl TransferService {
                 }
             }
         }
+        self.flush_sent_chunks(id)?;
         if let Some(files) = repair_requested {
             self.queue_for_file_repair(id, &files)?;
             return Ok(());

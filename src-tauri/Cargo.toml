@@ -109,7 +109,7 @@ rfd = "0.15"
 tauri-plugin-updater = "2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 smb2 = "0.27"
@@ -120,17 +120,15 @@ smb2 = "0.27"
 sha2 = { version = "0.10", features = ["asm"] }
 
 [profile.dev]
-# Fast local iteration and installable --debug packages share this cache.
-opt-level = 0
+# Keep debug assertions and incremental builds, with optimized transfer hot paths.
+opt-level = 3
 debug = 0
 lto = false
 codegen-units = 256
 incremental = true
 
-# QUIC processes every UDP packet in Rust. Leaving this hot path at opt-level=0
-# makes installable debug builds CPU-bound even with chunk hashing disabled.
-# Optimize stable network dependencies once; keep NodeSend itself incremental
-# and unoptimized so UI/business-code iteration remains fast.
+# QUIC processes every UDP packet in Rust. Keep its dependencies fully optimized;
+# the dev profile also optimizes NodeSend per-chunk framing and scheduling.
 [profile.dev.package.quinn]
 opt-level = 3
 [profile.dev.package.quinn-proto]

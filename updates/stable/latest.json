@@ -1,10 +1,10 @@
 {
   "version": "0.1.8-build.136",
-  "protocol_version": 9,
+  "protocol_version": 10,
   "notes": "Expanded the HTTP share browser with login, file search, upload, download, and WebDAV support.\r\nAdded NodeSend download tasks initiated from the browser, with cache handling.\r\nImproved HTTP, FTP, and SMB share configuration, including share names, listen IPs, ports, and credential management.\r\nUpdated transfer recovery, connection status, and related UI messages.",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR0hzYU4yMk5TUDhvMFVRZ2FUL3dYVVpsLzM5NG1mNGRNY1QzSEJHUnVGekwwbzh2UC9qeEZTTkJTVzRwaU81SFY3bU1lVWppSTFSdmpEeVhQZldLdGdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk0OTE2NjUyCWZpbGU6Tm9kZVNlbmRfMC4xLjgtYnVpbGQuMTM2X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuOC1idWlsZC4xMzYKa3VPVHhJQWhKVEhxTkIxanpCdFhWOGl6alpHU1pYRXJzZ0c5aXAzajgrbm9hK0l0TjFYaUdDZm9aYTJnRGVIa293RWlsWVBiOTRSWEFXYnVIRnZKQWc9PQo=",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR0EvUVJqK1ZkNDdMOWhrK1ljWHVwNmtBNC9iQkZhS3d3aUVhRngwdHJvanhSZ2xDVVQ3UmF0bGp0NzYzalNwRUZjUUZ3bmQxbU1EenZYSk5MRW9KT0FFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1MzY3MzgxCWZpbGU6Tm9kZVNlbmRfMC4xLjgtYnVpbGQuMTM2X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuOC1idWlsZC4xMzYKOTlRQktmSS96cnc1VlZWaUE4TGJmN0lXRHFyM3RHL09sempoWmc5WmwyZkJKak95Vjh6SUFEdWo2OWpvTERwN2RwbEtIUlk1VHlSK1dNaE16RjcxRHc9PQo=",
       "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.8/NodeSend_0.1.8.136_x64-setup.exe",
       "fallback_urls": [
         "https://github.com/picdupe/NodeSend/releases/download/v0.1.8/NodeSend_0.1.8.136_x64-setup.exe"

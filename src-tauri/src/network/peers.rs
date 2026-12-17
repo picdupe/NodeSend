@@ -18,6 +18,14 @@ pub struct Endpoint {
     pub last_seen: i64,
     pub error: Option<String>,
 }
+
+pub(crate) fn endpoint_matches_address(endpoint: &Endpoint, address: &str) -> bool {
+    let address = address.trim();
+    address == endpoint.address
+        || address.starts_with(&format!("{}:", endpoint.address))
+        || address == format!("[{}]", endpoint.address)
+        || address.starts_with(&format!("[{}]:", endpoint.address))
+}
 impl Endpoint {
     pub fn socket(&self, quic: bool) -> AppResult<SocketAddr> {
         let port = if quic { self.quic_port } else { self.tcp_port };
@@ -88,11 +96,15 @@ impl PeerStore {
             return Ok(());
         }
         if name.len() > 128 {
-            return Err(AppError::BadRequest("Node discovery packet is invalid".into()));
+            return Err(AppError::BadRequest(
+                "Node discovery packet is invalid".into(),
+            ));
         }
         let mut peers = crate::locks::lock(&self.peers);
         if peers.len() >= 2048 && !peers.contains_key(&node_id) {
-            return Err(AppError::Forbidden("Discovered device count exceeded the limit".into()));
+            return Err(AppError::Forbidden(
+                "Discovered device count exceeded the limit".into(),
+            ));
         }
         let previous = peers.get(&node_id).cloned();
         let peer = peers.entry(node_id.clone()).or_insert(Peer {

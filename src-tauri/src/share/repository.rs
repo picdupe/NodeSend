@@ -3,8 +3,8 @@
 //! - 每个函数对应一类数据操作：列表、按 ID/名称查询、创建、更新、删除、启停；
 //! - 不做路径安全检查（由 httpapi/security 负责），不处理 HTTP（职责分离，基线 §53）；
 //! - 创建时 token 模式自动生成 256-bit 随机令牌（十六进制）。
-use chrono::Utc;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use chrono::Utc;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use rusqlite::{params, Transaction};
@@ -35,16 +35,22 @@ pub fn set_protocol(
 
 pub fn validate_bind_ips(value: &str) -> AppResult<String> {
     let mut addresses = Vec::<std::net::IpAddr>::new();
-    for part in value.split(',').map(str::trim).filter(|part| !part.is_empty()) {
-        let address = part.parse::<std::net::IpAddr>().map_err(|_| {
-            AppError::BadRequest(format!("Invalid bind IP address: {part}"))
-        })?;
+    for part in value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        let address = part
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| AppError::BadRequest(format!("Invalid bind IP address: {part}")))?;
         if !addresses.contains(&address) {
             addresses.push(address);
         }
     }
     if addresses.is_empty() {
-        return Err(AppError::BadRequest("At least one bind IP is required".into()));
+        return Err(AppError::BadRequest(
+            "At least one bind IP is required".into(),
+        ));
     }
     let ipv4_wildcard = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
     let ipv6_wildcard = std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
@@ -109,7 +115,9 @@ pub fn get_by_protocol_share_name(
                 && share.protocol_share_name.eq_ignore_ascii_case(share_name)
         })
         .collect::<Vec<_>>();
-    Ok((matching.len() == 1).then(|| matching.into_iter().next()).flatten())
+    Ok((matching.len() == 1)
+        .then(|| matching.into_iter().next())
+        .flatten())
 }
 
 fn allocate_protocol_share_name(
@@ -125,9 +133,7 @@ fn allocate_protocol_share_name(
         .unwrap_or("share")
         .to_owned();
     let existing = {
-        let mut stmt = tx.prepare(
-            "SELECT protocol_share_name FROM shares WHERE protocol=?1",
-        )?;
+        let mut stmt = tx.prepare("SELECT protocol_share_name FROM shares WHERE protocol=?1")?;
         let rows = stmt.query_map([protocol.as_str()], |row| row.get::<_, String>(0))?;
         rows.collect::<Result<std::collections::HashSet<_>, _>>()?
             .into_iter()
@@ -311,7 +317,11 @@ pub fn update_connection(
     }
     let bind_ips = validate_bind_ips(bind_ips)?;
     let port_explicit = current.port_explicit || port != current.port;
-    let requested_port = if port != current.port { port } else { current.requested_port };
+    let requested_port = if port != current.port {
+        port
+    } else {
+        current.requested_port
+    };
     let stored_credential = match current.access_mode {
         AccessMode::Password => {
             let username = username
@@ -436,8 +446,13 @@ pub fn update(
     current.updated_at = Utc::now().to_rfc3339();
 
     let stored_credential = if current.access_mode == AccessMode::Password {
-        match (current.access_username.as_deref(), current.access_token.as_deref()) {
-            (Some(username), Some(password)) => Some(encode_password_credential(username, password)?),
+        match (
+            current.access_username.as_deref(),
+            current.access_token.as_deref(),
+        ) {
+            (Some(username), Some(password)) => {
+                Some(encode_password_credential(username, password)?)
+            }
             _ => None,
         }
     } else {
@@ -445,12 +460,7 @@ pub fn update(
     };
     db.with_transaction(|tx| {
         if let Some(canonical_path) = canonical_path.as_deref() {
-            ensure_path_available_in_transaction(
-                tx,
-                canonical_path,
-                current.protocol,
-                Some(id),
-            )?;
+            ensure_path_available_in_transaction(tx, canonical_path, current.protocol, Some(id))?;
         }
         tx.execute(
             "UPDATE shares SET name=?2, path=?3, access_mode=?4,
@@ -587,8 +597,7 @@ fn decode_access_credential(
     if access_mode == AccessMode::Password {
         if let Some(encoded) = stored.strip_prefix(PASSWORD_CREDENTIAL_PREFIX) {
             if let Ok(bytes) = URL_SAFE_NO_PAD.decode(encoded) {
-                if let Ok((username, password)) =
-                    serde_json::from_slice::<(String, String)>(&bytes)
+                if let Ok((username, password)) = serde_json::from_slice::<(String, String)>(&bytes)
                 {
                     return (Some(username), Some(password));
                 }

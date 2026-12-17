@@ -129,7 +129,9 @@ impl BrowserManager {
     pub async fn connect(&self, input: BrowserConnectionInput) -> AppResult<BrowserConnection> {
         let address = input.address.trim().to_string();
         if address.is_empty() || input.name.trim().is_empty() {
-            return Err(AppError::BadRequest("Connection name and address cannot be empty".into()));
+            return Err(AppError::BadRequest(
+                "Connection name and address cannot be empty".into(),
+            ));
         }
         validate_address(input.protocol, &address)?;
         let id = format!("conn-{:032x}", rand::random::<u128>());
@@ -221,7 +223,9 @@ impl BrowserManager {
     pub async fn test(&self, input: BrowserConnectionInput) -> AppResult<()> {
         let address = input.address.trim().to_string();
         if address.is_empty() || input.name.trim().is_empty() {
-            return Err(AppError::BadRequest("Connection name and address cannot be empty".into()));
+            return Err(AppError::BadRequest(
+                "Connection name and address cannot be empty".into(),
+            ));
         }
         validate_address(input.protocol, &address)?;
         let session = Session {
@@ -244,7 +248,9 @@ impl BrowserManager {
     pub fn update(&self, id: &str, input: BrowserConnectionInput) -> AppResult<BrowserConnection> {
         let address = input.address.trim().to_string();
         if address.is_empty() || input.name.trim().is_empty() {
-            return Err(AppError::BadRequest("Connection name and address cannot be empty".into()));
+            return Err(AppError::BadRequest(
+                "Connection name and address cannot be empty".into(),
+            ));
         }
         validate_address(input.protocol, &address)?;
         let mut sessions = crate::locks::lock(&self.sessions);
@@ -273,7 +279,9 @@ impl BrowserManager {
     pub fn remove_connection(&self, id: &str) -> AppResult<()> {
         let mut sessions = crate::locks::lock(&self.sessions);
         if !sessions.contains_key(id) {
-            return Err(AppError::NotFound("Connection configuration does not exist".into()));
+            return Err(AppError::NotFound(
+                "Connection configuration does not exist".into(),
+            ));
         }
         self.app.db.with_conn(|conn| {
             conn.execute(
@@ -406,7 +414,11 @@ impl BrowserManager {
             BrowserProtocol::Ftp => {
                 ftp_simple(&session, &format!("MKD {}", ftp_path(&session, &path)?)).await?
             }
-            _ => return Err(AppError::Forbidden("This protocol does not support creating directories".into())),
+            _ => {
+                return Err(AppError::Forbidden(
+                    "This protocol does not support creating directories".into(),
+                ))
+            }
         }
         Ok(())
     }
@@ -421,7 +433,9 @@ impl BrowserManager {
             BrowserProtocol::Local | BrowserProtocol::Smb => {
                 let p = safe_local_existing(&session.public.address, &path)?;
                 if path.is_empty() {
-                    return Err(AppError::Forbidden("Cannot delete the connection root".into()));
+                    return Err(AppError::Forbidden(
+                        "Cannot delete the connection root".into(),
+                    ));
                 }
                 if fs::metadata(&p).await?.is_dir() {
                     fs::remove_dir_all(p).await?
@@ -431,7 +445,11 @@ impl BrowserManager {
             }
             BrowserProtocol::Webdav => webdav_method(&session, &path, "DELETE", None).await?,
             BrowserProtocol::Ftp => ftp_delete(&session, &path).await?,
-            _ => return Err(AppError::Forbidden("This protocol does not support deletion".into())),
+            _ => {
+                return Err(AppError::Forbidden(
+                    "This protocol does not support deletion".into(),
+                ))
+            }
         }
         Ok(())
     }
@@ -449,7 +467,9 @@ impl BrowserManager {
         }
         let path = normalize_remote_path(&path)?;
         if path.is_empty() {
-            return Err(AppError::BadRequest("Cannot rename the connection root".into()));
+            return Err(AppError::BadRequest(
+                "Cannot rename the connection root".into(),
+            ));
         }
         let parent = Path::new(&path)
             .parent()
@@ -496,7 +516,11 @@ impl BrowserManager {
                 webdav_method(&session, &path, "MOVE", Some(&target)).await?
             }
             BrowserProtocol::Ftp => ftp_rename(&session, &path, &target).await?,
-            _ => return Err(AppError::Forbidden("This protocol does not support moving items".into())),
+            _ => {
+                return Err(AppError::Forbidden(
+                    "This protocol does not support moving items".into(),
+                ))
+            }
         }
         Ok(())
     }
@@ -549,13 +573,17 @@ impl BrowserManager {
             .decode(value)
             .map_err(|_| AppError::Crypto("Invalid connection password format".into()))?;
         if raw.len() < 12 {
-            return Err(AppError::Crypto("Invalid connection password format".into()));
+            return Err(AppError::Crypto(
+                "Invalid connection password format".into(),
+            ));
         }
         let cipher = Aes256Gcm::new_from_slice(&self.credential_key())
             .map_err(|e| AppError::Crypto(e.to_string()))?;
         let plaintext = cipher
             .decrypt(Nonce::from_slice(&raw[..12]), &raw[12..])
-            .map_err(|_| AppError::Crypto("Connection password cannot be decrypted on this device".into()))?;
+            .map_err(|_| {
+                AppError::Crypto("Connection password cannot be decrypted on this device".into())
+            })?;
         Ok(Some(String::from_utf8(plaintext).map_err(|_| {
             AppError::Crypto("Invalid connection password format".into())
         })?))
@@ -624,8 +652,7 @@ fn validate_address(protocol: BrowserProtocol, address: &str) -> AppResult<()> {
                 url::Url::parse(address).map_err(|e| AppError::BadRequest(e.to_string()))?;
             if parsed.scheme() != "http" && parsed.scheme() != "https" {
                 Err(AppError::BadRequest(
-                    "WebDAV address must start with http:// or https://"
-                        .into(),
+                    "WebDAV address must start with http:// or https://".into(),
                 ))
             } else if !parsed.username().is_empty()
                 || parsed.password().is_some()
@@ -679,7 +706,9 @@ fn safe_local_existing(root: &str, path: &str) -> AppResult<PathBuf> {
     let base = Path::new(root).canonicalize()?;
     let target = local_path(root, path).canonicalize()?;
     if !target.starts_with(&base) {
-        return Err(AppError::Forbidden("Path is outside the connection root".into()));
+        return Err(AppError::Forbidden(
+            "Path is outside the connection root".into(),
+        ));
     }
     Ok(target)
 }
@@ -694,19 +723,25 @@ fn safe_local_target(root: &str, path: &str) -> AppResult<PathBuf> {
     let base = Path::new(root).canonicalize()?;
     let real_parent = parent.canonicalize()?;
     if !real_parent.starts_with(&base) {
-        return Err(AppError::Forbidden("Path is outside the connection root".into()));
+        return Err(AppError::Forbidden(
+            "Path is outside the connection root".into(),
+        ));
     }
     if target.exists() {
         let real_target = target.canonicalize()?;
         if !real_target.starts_with(&base) {
-            return Err(AppError::Forbidden("Path is outside the connection root".into()));
+            return Err(AppError::Forbidden(
+                "Path is outside the connection root".into(),
+            ));
         }
     }
     Ok(target)
 }
 fn validate_local_destination(path: &str) -> AppResult<()> {
     if path.trim().is_empty() {
-        Err(AppError::BadRequest("Local file path cannot be empty".into()))
+        Err(AppError::BadRequest(
+            "Local file path cannot be empty".into(),
+        ))
     } else {
         Ok(())
     }
@@ -1158,7 +1193,9 @@ async fn ftp_store(s: &Session, path: &str, local: &str) -> AppResult<()> {
 }
 async fn ftp_delete(s: &Session, path: &str) -> AppResult<()> {
     if path.is_empty() {
-        return Err(AppError::Forbidden("Cannot delete the connection root".into()));
+        return Err(AppError::Forbidden(
+            "Cannot delete the connection root".into(),
+        ));
     }
     let full = ftp_path(s, path)?;
     let mut control = ftp_connect(s).await?;

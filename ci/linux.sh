@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Build NodeSend and its AppImage on a Linux builder.
-# Usage: ./scripts/linux.sh [debug] [stable|test]
+# Usage: ./ci/linux.sh [debug] [stable|test]
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
@@ -12,7 +12,7 @@ for arg in "$@"; do
   case "$arg" in
     debug) PROFILE_ARG="debug" ;;
     stable|test) CHANNEL="$arg" ;;
-    *) echo "Unknown argument: $arg. Usage: ./scripts/linux.sh [debug] [stable|test]" >&2; exit 2 ;;
+    *) echo "Unknown argument: $arg. Usage: ./ci/linux.sh [debug] [stable|test]" >&2; exit 2 ;;
   esac
 done
 echo "Update channel: $CHANNEL"
@@ -22,7 +22,7 @@ if [[ -z "$PYTHON" ]]; then
   echo "Python 3 is required to synchronize the release version." >&2
   exit 127
 fi
-"$PYTHON" scripts/version.py sync
+"$PYTHON" ci/version.py sync
 
 if ! command -v cargo >/dev/null 2>&1; then
   echo "Rust/Cargo is required to build NodeSend. Install it with:" >&2
@@ -35,7 +35,7 @@ if [[ "$PROFILE_ARG" != "debug" ]]; then
   : "${TAURI_SIGNING_PRIVATE_KEY:?Set TAURI_SIGNING_PRIVATE_KEY to the updater signing key (keep it outside the repository) before a release build.}"
   NODESEND_UPDATER_PUBLIC_KEY="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json", encoding="utf-8"))["plugins"]["updater"]["pubkey"])')"
   export NODESEND_UPDATER_PUBLIC_KEY
-  : "${NODESEND_UPDATER_PUBLIC_KEY:?The updater public key is missing from src-tauri/tauri.conf.json. Run scripts/signing.ps1 on Windows first.}"
+  : "${NODESEND_UPDATER_PUBLIC_KEY:?The updater public key is missing from src-tauri/tauri.conf.json. Configure the updater signing public key.}"
 fi
 
 npm run build
@@ -93,7 +93,7 @@ path = Path(os.environ["NODESEND_MANIFEST_PATH"])
 path.parent.mkdir(parents=True, exist_ok=True)
 version = os.environ["NODESEND_MANIFEST_VERSION"]
 platform = os.environ["NODESEND_MANIFEST_PLATFORM"]
-tuning_source = (Path(__file__).resolve().parent.parent / "src-tauri" / "src" / "tuning.rs").read_text(encoding="utf-8")
+tuning_source = (Path.cwd() / "src-tauri" / "src" / "tuning.rs").read_text(encoding="utf-8")
 protocol_match = re.search(
     r"(?m)^\s*pub\(crate\)\s+const\s+PROTOCOL_VERSION:\s*u16\s*=\s*(\d+);",
     tuning_source,

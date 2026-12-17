@@ -54,7 +54,7 @@ def sync() -> None:
         rf'\g<1>{version}.{build}\2',
         "MSI version",
     )
-    replace_one(ROOT / "scripts/nsis-hooks.nsh", r'(?m)^!define NODESEND_PUBLIC_VERSION "[^"]+"$', f'!define NODESEND_PUBLIC_VERSION "{label}"', "NSIS display version")
+    replace_one(ROOT / "src-tauri/installer/nsis-hooks.nsh", r'(?m)^!define NODESEND_PUBLIC_VERSION "[^"]+"$', f'!define NODESEND_PUBLIC_VERSION "{label}"', "NSIS display version")
     replace_one(ROOT / "src-tauri/Cargo.toml", r'(?m)^(version\s*=\s*")[^"]+(")', rf'\g<1>{semver}\2', "Cargo package version")
     replace_one(ROOT / "src-tauri/Cargo.lock", r'(?m)(^name = "nodesend"\s+version = ")[^"]+(\")', rf'\g<1>{semver}\2', "Cargo lock package version")
     replace_one(ROOT / "src-tauri/gen/android/app/tauri.properties", r'(?m)^tauri\.android\.versionName=.*$', f"tauri.android.versionName={label}", "Android version name")

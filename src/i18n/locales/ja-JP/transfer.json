@@ -147,6 +147,7 @@
       "unexpectedExit": "プロセスの予期しない終了を検出しました。タスク接続の復旧を待っています",
       "exitedFromTray": "ユーザーがトレイから終了しました。タスクはオフラインです。手動で再開できます",
       "receiverRejected": "受信側が転送を拒否しました",
+      "peerAccepted": "受信側が転送を承認しました",
       "receiveStarted": "受信が承認されました。受信を開始します",
       "appExitNotified": "アプリ終了に伴い、自動再接続を停止するよう相手に通知しました",
       "filesCommitted": "すべてのファイルを保存して確定し、転送完了を通知しました",
@@ -187,6 +188,7 @@
       "unknownPeerStatus": "不明な状態",
       "untranslated": "表示に対応していないイベントがあります。",
       "peerStatusValues": {
+        "accepted": "承認済み",
         "resumed": "再開済み",
         "paused": "一時停止中",
         "finish": "受信完了",
