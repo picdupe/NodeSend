@@ -4,28 +4,28 @@
   "notes": "### Fixed\r\n- Render Markdown release notes in the in-app update dialog.\r\n\r\n### Improved\r\n- Reworked direct transfers with in-memory write queues, resumable chunk tracking, and final manifest verification.\r\n- Tuned transfer concurrency and transport selection for different link speeds.\r\n- Build and publish Windows, Android, and Linux packages through CI.\r\n\r\n### Breaking changes\r\n- Transfer protocol v10 requires both peers to run a compatible version.",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR1BrQUZnY3lGRUx0WmRWZHI2K0s3S0M5RGh5MGtzRW1HSytScmk4UDBLU1ZoVmVIaEltbUZFVXVwTXFUTjM3Tk8wNHEyak9BNVpqZEdvdGVNMnoyZ3dFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTg3MTY2CWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM5X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuOS1idWlsZC4xMzkKM3NtRDJ0Tk5vMlBuamhRbWEvcllPTlN6Q3ZLRVpHaENsTFBudW5SUHovYkZiUGlDU2VJblFqNEFQdEhVRVlPTWU5cnlpUzdkKzdpaC9iTXFIM2Y5Q2c9PQo=",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR09WdE9SckRsUjdUbTJjZGpsMlRhdFRlNkRHRG03cmtRZ3FPeDdhZS9EVnFLbWt3SHQ5R2J3ZzhsWHpMU2lNdmU3REhFaHc1VFhQTE9PVzhXbTFudUFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NjAwNDMzCWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM5X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuOS1idWlsZC4xMzkKbncwbG5ZUklvVDkxWFdkYkg1elZLYUt2TXdBRWh5MUE0dTNqbUVLKzM1TnpzaVhsK1hlamZYWjcza3RYTTFGVW1CQnN0TWpsVERrL3g1cFE3MWhVQXc9PQo=",
       "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.139_x64-setup.exe",
       "fallback_urls": [
         "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.139_x64-setup.exe"
       ]
     },
     "windows-i686": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR0lrMlVuaVE4T0xFaTI1dkRZK0djWjdWOGJsbUg2YzRra3czZExRdS9uRGE4NEdmd3N4QituTDY3VUxlRkJFeFlJSy9QK0VxSkFtQVE1NDNNdmZUUVE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTg3NzI2CWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM5X3g4Ni1zZXR1cC5leGUJdmVyc2lvbjowLjEuOS1idWlsZC4xMzkKclJ2Sk41Ym5UTkxMQjFhdjBTblNtVS9EK0FqZ0RpZ3RVYmMrcGM0dEM2VjlsYTFkY2U0M1oxbmN5ZEFvdkM1R2VnWjNLOEhxK051MVpEbzVqTHNnQ0E9PQo=",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR0EvaXNrQkJwTmdDMXRLZGpNdTFGemc4blQ1VFJ6aEwxNjZWRUJFcGM3RFZ4dDlxTGw4aW9COTJhdFJaT3RJdjVWZlJOUTdTTkFPaWtUTUU1K0wrQ3c0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NjAxMTEwCWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM5X3g4Ni1zZXR1cC5leGUJdmVyc2lvbjowLjEuOS1idWlsZC4xMzkKYkw3K0dzU0FKOGhuTWlhV3pXVzJNS0pTSHFHbjFYaWR4OXRJUWFZc2dUNWQvblh5OFRyOG5OVHBhc2NBN3RoRm5qc2JMQjJHUGcrcFlCLzlMbjNoQ0E9PQo=",
       "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.139_x86-setup.exe",
       "fallback_urls": [
         "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.139_x86-setup.exe"
       ]
     },
     "windows-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR0gwMkdRaXhqODFJNk5jMC9PelNVTGp5ZklSUGkyYXhKQmxMT2srKzNnamZ5cTEwMXVsWHNvaVdiNUNMU2d4YWFPZnBuZ240d3AvMTA5RkRaeVVHU0FnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTg4MjgzCWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM5X2FybTY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMS45LWJ1aWxkLjEzOQozNHBQTHB2SmtmZndXdzVGYnRrUHRHZWg1NklDUWp3bm42TUFVZE44NzI0RkpXVGlvOTRFeC8vbHlvQzRYQlZJUWpoN1psclR4MU93SDVQSlVyQm9EUT09Cg==",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR0JGNFJoUU1lRFpUSVo4Tzkrc3VKRytKOEU5QkhZS0JjZGk2NzV3YnpoK2pTWHpTckFGejQydENXWURHZkdDeG5XYVJhbzBGMmdFRWFlQzEvRmhxOUFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NjAxNzc1CWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM5X2FybTY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMS45LWJ1aWxkLjEzOQpkMjdJdXRYM29WTVpvajhwSUp5enZQcWV2ZUUwZVRaZW54TWNsZUdsMktYM3l0a2Y5QTdQeVFacWxIcEdTRVdMdHpHN2RBTVZId200VGVWRTExTjlEZz09Cg==",
       "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.139_arm64-setup.exe",
       "fallback_urls": [
         "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.139_arm64-setup.exe"
       ]
     },
     "linux-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR0IxNC9GZnhQcENvR0JpZUZmZlJrek9uR1BOY0IzRmRyTDR0bVMvWXh4aVoySnpvN1VrdXpCbHA4WTlkVjRXM2ExZmNCWXF2K2tqbTJlQlFSU0QrMHdRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTg2OTMzCWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM5X2FtZDY0LkFwcEltYWdlCXZlcnNpb246MC4xLjktYnVpbGQuMTM5Ck5rNm5Qeno2bGhjLzJlV3NRVU53R2pvdnlyU2dXSnlnN1MxMVFuOFpvdWlFZzRVQWkycXZwa2ZXRVYvQnh4TlBjVXJpSFBGeC9aeEIrK2JpSENhU0FnPT0K",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR05TYzYzcjlFZnozRDdrTHkyS0lVcGNCUmFwaUVNT2J0L05aeFUrcjVieWt5RUlGRFFqemQ0OGhVbFpncEZXN0lMc3ZWVEU0RUlmeWtMZDRST2R1bkFnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NjAwMjUzCWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM5X2FtZDY0LkFwcEltYWdlCXZlcnNpb246MC4xLjktYnVpbGQuMTM5CkdBUFlGMVNZMHQzdkNad2dka3JxaVFQVWk1a2Ywa09VQW90TDRvQmhKWUZVdkpibUpOWmwzRFpPc1R3SDAzT0lDMU5RT1lFK01jOEJFTlYwWFJQckFBPT0K",
       "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139_x86_64.AppImage",
       "fallback_urls": [
         "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139_x86_64.AppImage"
@@ -42,41 +42,41 @@
         "fallbackUrls": [
           "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-arm64-v8a-release.apk"
         ],
-        "sha256": "0fb8c7c8918e27176032146787ef83034d3429917e0596ec70088fc78d1ae3d2"
+        "sha256": "0eaec8f75415e0b5ea1aa2b01f137164bed844672739c76b2cb9cbe3fd025f34"
       },
       "armeabi-v7a": {
         "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-armeabi-v7a-release.apk",
         "fallbackUrls": [
           "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-armeabi-v7a-release.apk"
         ],
-        "sha256": "298efc050307c4581548d489a27c32a38d3ae0060100a29e36a7bab34ccca6a0"
+        "sha256": "2c3385b76c8f1dbbe9ae8a5520cfc9ca89bda99fba8254f26c6027dd3f26baa4"
       },
       "x86": {
         "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-x86-release.apk",
         "fallbackUrls": [
           "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-x86-release.apk"
         ],
-        "sha256": "f8a8e7eeba0df174e77a788fc17fc468d9f5377f5af6d711c5a5f1e16c7fc738"
+        "sha256": "808e503e559fc34bfc03e1ec9517e1c2e6bced82cafbb4eb946a9104f88e259d"
       },
       "x86_64": {
         "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-x86_64-release.apk",
         "fallbackUrls": [
           "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-x86_64-release.apk"
         ],
-        "sha256": "f91ff9fb6673c9111ef2200ec3e1b9676de293400c3dfe96bf6d24daab3217ec"
+        "sha256": "8ca6d38ff966ee50ad31c19c55ccf0d5121e5886eff07e10897b7a532de8f2ce"
       },
       "universal": {
         "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-universal-release.apk",
         "fallbackUrls": [
           "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-universal-release.apk"
         ],
-        "sha256": "f4d611d53164baf2e296c41f08f775f07e4e905e07ef47b14635a769b6b941d9"
+        "sha256": "972fb1bc75f40a33061a2a87192ede0b429a1f1066250d9b503f1dae728a3a87"
       }
     },
     "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-arm64-v8a-release.apk",
     "fallbackUrls": [
       "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-arm64-v8a-release.apk"
     ],
-    "sha256": "0fb8c7c8918e27176032146787ef83034d3429917e0596ec70088fc78d1ae3d2"
+    "sha256": "0eaec8f75415e0b5ea1aa2b01f137164bed844672739c76b2cb9cbe3fd025f34"
   }
 }
