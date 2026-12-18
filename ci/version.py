@@ -57,8 +57,11 @@ def sync() -> None:
     replace_one(ROOT / "src-tauri/installer/nsis-hooks.nsh", r'(?m)^!define NODESEND_PUBLIC_VERSION "[^"]+"$', f'!define NODESEND_PUBLIC_VERSION "{label}"', "NSIS display version")
     replace_one(ROOT / "src-tauri/Cargo.toml", r'(?m)^(version\s*=\s*")[^"]+(")', rf'\g<1>{semver}\2', "Cargo package version")
     replace_one(ROOT / "src-tauri/Cargo.lock", r'(?m)(^name = "nodesend"\s+version = ")[^"]+(\")', rf'\g<1>{semver}\2', "Cargo lock package version")
-    replace_one(ROOT / "src-tauri/gen/android/app/tauri.properties", r'(?m)^tauri\.android\.versionName=.*$', f"tauri.android.versionName={label}", "Android version name")
-    replace_one(ROOT / "src-tauri/gen/android/app/tauri.properties", r'(?m)^tauri\.android\.versionCode=.*$', f"tauri.android.versionCode={android_code}", "Android version code")
+    # Gradle reads version.json. A clean checkout has no Tauri-generated properties.
+    android_properties = ROOT / "src-tauri/gen/android/app/tauri.properties"
+    if android_properties.is_file():
+        replace_one(android_properties, r'(?m)^tauri\.android\.versionName=.*$', f"tauri.android.versionName={label}", "Android version name")
+        replace_one(android_properties, r'(?m)^tauri\.android\.versionCode=.*$', f"tauri.android.versionCode={android_code}", "Android version code")
     print(f"NodeSend version synchronized: {label} (internal: {semver}; Android versionCode: {android_code})")
 
 
