@@ -23,7 +23,18 @@ fn main() {
 
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        embed_test_manifest();
+        // Integration tests are local-only and may be absent in a CI checkout.
+        println!("cargo:rerun-if-changed=tests");
+        let has_integration_tests = std::fs::read_dir("tests").is_ok_and(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                let path = entry.path();
+                (path.is_file() && path.extension().is_some_and(|ext| ext == "rs"))
+                    || path.join("main.rs").is_file()
+            })
+        });
+        if has_integration_tests {
+            embed_test_manifest();
+        }
     }
 }
 
