@@ -18,7 +18,6 @@
     "windows:check": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows.ps1 -Check",
     "windows:dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows.ps1 -Dev",
     "windows:fast": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows.ps1 -Fast -Bundle nsis",
-    "ci:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File ci/windows.ps1",
     "windows:build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows.ps1",
     "windows:nsis": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows.ps1 -Bundle nsis",
     "windows:msi": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows.ps1 -Bundle msi",

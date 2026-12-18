@@ -47,8 +47,13 @@ class NodeSendUpdaterPlugin(private val activity: android.app.Activity) : Plugin
                     ?: throw IllegalStateException("该更新通道尚未发布 Android 更新信息。")
                 val version = androidUpdate.optString("version", payload.optString("version"))
                 val versionCode = androidUpdate.optLong("versionCode", -1L)
-                val downloadUrl = androidUpdate.optString("url", "")
-                val sha256 = androidUpdate.optString("sha256", "").lowercase(Locale.ROOT)
+                val installedAbi = installedApkVariant()
+                val packages = androidUpdate.optJSONObject("packages")
+                val artifact = packages?.optJSONObject(installedAbi)
+                    ?: if (packages == null && installedAbi == "arm64-v8a") androidUpdate
+                    else throw IllegalStateException("该更新通道尚未发布 $installedAbi 安装包。")
+                val downloadUrl = artifact.optString("url", "")
+                val sha256 = artifact.optString("sha256", "").lowercase(Locale.ROOT)
                 if (version.isBlank() || versionCode <= 0 || !downloadUrl.startsWith("https://") || !sha256.matches(Regex("[0-9a-f]{64}"))) {
                     throw IllegalStateException("Android 更新清单缺少有效的版本号、下载地址或 SHA-256。")
                 }
@@ -65,7 +70,7 @@ class NodeSendUpdaterPlugin(private val activity: android.app.Activity) : Plugin
                     invoke.resolve(JSObject().put("updateAvailable", true).put("version", version).put("versionCode", versionCode)
                         .put("currentVersion", packageInfo.versionName ?: "").put("currentVersionCode", currentCode)
                         .put("notes", payload.optString("notes", "")).put("downloadUrl", downloadUrl)
-                        .put("fallbackUrls", androidUpdate.optJSONArray("fallbackUrls") ?: org.json.JSONArray())
+                        .put("fallbackUrls", artifact.optJSONArray("fallbackUrls") ?: org.json.JSONArray())
                         .put("sha256", sha256)
                         .put("protocolVersion", payload.optInt("protocol_version", -1)))
                 }
@@ -177,4 +182,26 @@ class NodeSendUpdaterPlugin(private val activity: android.app.Activity) : Plugin
 
     @Suppress("DEPRECATION")
     private fun legacyVersionCode(info: android.content.pm.PackageInfo): Long = info.versionCode.toLong()
+
+    private fun installedApkVariant(): String {
+        val info = activity.applicationInfo
+        val paths = listOf(info.sourceDir) + info.splitSourceDirs.orEmpty()
+        val abis = mutableSetOf<String>()
+        for (path in paths) {
+            java.util.zip.ZipFile(path).use { apk ->
+                val entries = apk.entries()
+                while (entries.hasMoreElements()) {
+                    val name = entries.nextElement().name
+                    if (name.startsWith("lib/") && name.endsWith("/libnodesend_lib.so")) {
+                        abis.add(name.split('/')[1])
+                    }
+                }
+            }
+        }
+        return when (abis.size) {
+            0 -> throw IllegalStateException("无法识别当前安装包的架构。")
+            1 -> abis.single()
+            else -> "universal"
+        }
+    }
 }

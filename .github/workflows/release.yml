@@ -1,6 +1,7 @@
 name: Release NodeSend
 
 'on':
+  workflow_dispatch:
   push:
     tags:
       - 'v*'
@@ -13,11 +14,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    if: ${{ !github.event.deleted }}
+  desktop-mobile:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows, android]
+    if: ${{ github.event_name == 'push' && !github.event.deleted }}
     runs-on: windows-2022
-    outputs:
-      metadata_commit: ${{ steps.publish.outputs.metadata_commit }}
     timeout-minutes: 180
     steps:
       - name: Check out the tagged commit
@@ -44,14 +47,1034 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      - name: Prepare embedded build tools
+        shell: python
+        run: |
+          from pathlib import Path
+          tools = Path(".release-tools")
+          tools.mkdir()
+          source = (
+              '#!/usr/bin/env python3\n'
+              '"""Synchronize NodeSend version metadata or manually increment its build number."""\n'
+              '\n'
+              'from __future__ import annotations\n'
+              '\n'
+              'import argparse\n'
+              'import json\n'
+              'import re\n'
+              'from pathlib import Path\n'
+              '\n'
+              '\n'
+              'ROOT = Path(__file__).resolve().parent.parent\n'
+              'VERSION_FILE = ROOT / "version.json"\n'
+              '\n'
+              '\n'
+              'def read_version() -> tuple[str, int, str, int]:\n'
+              '    data = json.loads(VERSION_FILE.read_text(encoding="utf-8"))\n'
+              '    version = data.get("version")\n'
+              '    build = data.get("build")\n'
+              '    if not isinstance(version, str) or not re.fullmatch(r"\\d+\\.\\d+\\.\\d+", version):\n'
+              '        raise SystemExit(\'version.json: "version" must use MAJOR.MINOR.PATCH, e.g. "3.4.8".\')\n'
+              '    if isinstance(build, bool) or not isinstance(build, int) or not 1 <= build <= 999:\n'
+              '        raise SystemExit(\'version.json: "build" must be an integer from 1 to 999.\')\n'
+              '    major, minor, patch = (int(part) for part in version.split("."))\n'
+              '    if major > 20 or minor > 99 or patch > 99:\n'
+              '        raise SystemExit("Version must fit the Android versionCode scheme (major <= 20, minor/patch <= 99).")\n'
+              '    semver = f"{version}-build.{build}"\n'
+              '    android_code = major * 100_000_000 + minor * 1_000_000 + patch * 10_000 + build\n'
+              '    return version, build, semver, android_code\n'
+              '\n'
+              '\n'
+              'def replace_one(path: Path, pattern: str, replacement: str, description: str) -> None:\n'
+              '    content = path.read_text(encoding="utf-8")\n'
+              '    updated, count = re.subn(pattern, replacement, content, count=1, flags=re.MULTILINE)\n'
+              '    if count != 1:\n'
+              '        raise SystemExit(f"Could not update {description} in {path.relative_to(ROOT)} (matches: {count}).")\n'
+              '    if updated != content:\n'
+              '        path.write_text(updated, encoding="utf-8", newline="")\n'
+              '\n'
+              '\n'
+              'def sync() -> None:\n'
+              '    version, build, semver, android_code = read_version()\n'
+              "    # Android's user-visible version must match the Windows release label and\n"
+              '    # must not expose the internal SemVer build prerelease suffix.\n'
+              '    label = f"{version}.{build}"\n'
+              '\n'
+              '    replace_one(ROOT / "package.json", r\'("version"\\s*:\\s*")[^"]+("\\s*,)\', rf\'\\g<1>{semver}\\2\', "package.json version")\n'
+              '    replace_one(ROOT / "package-lock.json", r\'("name": "nodesend",\\s*"version": ")[^"]+\', rf\'\\g<1>{semver}\', "package-lock root version")\n'
+              '    replace_one(ROOT / "package-lock.json", r\'("": \\{\\s*"name": "nodesend",\\s*"version": ")[^"]+\', rf\'\\g<1>{semver}\', "package-lock package version")\n'
+              '    replace_one(ROOT / "src-tauri/tauri.conf.json", r\'("version"\\s*:\\s*")[^"]+("\\s*,)\', rf\'\\g<1>{semver}\\2\', "Tauri version")\n'
+              '    replace_one(\n'
+              '        ROOT / "src-tauri/tauri.conf.json",\n'
+              '        r\'("wix"\\s*:\\s*\\{\\s*"version"\\s*:\\s*")[^"]+(")\',\n'
+              "        rf'\\g<1>{version}.{build}\\2',\n"
+              '        "MSI version",\n'
+              '    )\n'
+              '    replace_one(ROOT / "src-tauri/installer/nsis-hooks.nsh", r\'(?m)^!define NODESEND_PUBLIC_VERSION "[^"]+"$\', f\'!define NODESEND_PUBLIC_VERSION "{label}"\', "NSIS display version")\n'
+              '    replace_one(ROOT / "src-tauri/Cargo.toml", r\'(?m)^(version\\s*=\\s*")[^"]+(")\', rf\'\\g<1>{semver}\\2\', "Cargo package version")\n'
+              '    replace_one(ROOT / "src-tauri/Cargo.lock", r\'(?m)(^name = "nodesend"\\s+version = ")[^"]+(\\")\', rf\'\\g<1>{semver}\\2\', "Cargo lock package version")\n'
+              '    # Gradle reads version.json. A clean checkout has no Tauri-generated properties.\n'
+              '    android_properties = ROOT / "src-tauri/gen/android/app/tauri.properties"\n'
+              '    if android_properties.is_file():\n'
+              '        replace_one(android_properties, r\'(?m)^tauri\\.android\\.versionName=.*$\', f"tauri.android.versionName={label}", "Android version name")\n'
+              '        replace_one(android_properties, r\'(?m)^tauri\\.android\\.versionCode=.*$\', f"tauri.android.versionCode={android_code}", "Android version code")\n'
+              '    print(f"NodeSend version synchronized: {label} (internal: {semver}; Android versionCode: {android_code})")\n'
+              '\n'
+              '\n'
+              'def increment() -> None:\n'
+              '    data = json.loads(VERSION_FILE.read_text(encoding="utf-8"))\n'
+              '    _, build, _, _ = read_version()\n'
+              '    if build >= 999:\n'
+              '        raise SystemExit("Build number reached 999. Set a new product version and reset build to 1 in version.json.")\n'
+              '    data["build"] = build + 1\n'
+              '    VERSION_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8", newline="")\n'
+              '    sync()\n'
+              '\n'
+              '\n'
+              'def main() -> None:\n'
+              '    parser = argparse.ArgumentParser(description=__doc__)\n'
+              '    parser.add_argument("action", choices=("sync", "increment"), help="sync metadata or manually increment the build number")\n'
+              '    args = parser.parse_args()\n'
+              '    if args.action == "sync":\n'
+              '        sync()\n'
+              '    else:\n'
+              '        increment()\n'
+              '\n'
+              '\n'
+              'if __name__ == "__main__":\n'
+              '    main()\n'
+          )
+          (tools / 'version.py').write_bytes(source.encode('utf-8'))
+          source = (
+              'param(\n'
+              "    [ValidateSet('x64', 'x86', 'arm64')]\n"
+              "    [string]$Architecture = 'x64',\n"
+              '    [switch]$Check,\n'
+              '    [switch]$Dev,\n'
+              '    [switch]$Fast,\n'
+              "    [ValidateSet('all', 'nsis', 'msi')]\n"
+              "    [string]$Bundle = 'all',\n"
+              "    [ValidateSet('stable', 'test')]\n"
+              "    [string]$Channel = 'stable',\n"
+              "    [string]$WindowsSdk = '',\n"
+              "    [string]$UpdateDownloadBaseUrl = ''\n"
+              ')\n'
+              '\n'
+              "$ErrorActionPreference = 'Stop'\n"
+              '$projectRoot = Split-Path $PSScriptRoot -Parent\n'
+              "$versionScript = Join-Path $PSScriptRoot 'version.py'\n"
+              '$python = Get-Command python -ErrorAction SilentlyContinue\n'
+              "if (-not $python) { throw 'Python 3 is required to synchronize the release version. Install Python and ensure python.exe is on PATH.' }\n"
+              '$versionAction = & $python.Source $versionScript sync\n'
+              "if ($LASTEXITCODE -ne 0) { throw 'Could not synchronize NodeSend version metadata.' }\n"
+              'Write-Output $versionAction\n'
+              "$msvcScript = Join-Path $PSScriptRoot 'msvc.cmd'\n"
+              '\n'
+              '$vswhereCandidates = @()\n'
+              'if (${env:ProgramFiles(x86)}) {\n'
+              "    $vswhereCandidates += Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'\n"
+              '}\n'
+              'if ($env:ProgramFiles) {\n'
+              "    $vswhereCandidates += Join-Path $env:ProgramFiles 'Microsoft Visual Studio/Installer/vswhere.exe'\n"
+              '}\n'
+              '$vswhereCandidates = $vswhereCandidates | Where-Object { Test-Path -LiteralPath $_ }\n'
+              '$vswhere = $vswhereCandidates | Select-Object -First 1\n'
+              "if (-not $vswhere) { throw 'vswhere.exe was not found. Install Visual Studio Installer first.' }\n"
+              '\n'
+              '$vsInstall = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1).Trim()\n'
+              "if (-not $vsInstall) { throw 'Visual Studio C++ x64 build tools were not found.' }\n"
+              "$vcvars = Join-Path $vsInstall 'VC/Auxiliary/Build/vcvarsall.bat'\n"
+              'if (-not (Test-Path -LiteralPath $vcvars)) { throw "vcvarsall.bat was not found: $vcvars" }\n'
+              '$rc = $null\n'
+              'if ($env:WindowsSdkDir -and $env:WindowsSDKVersion) {\n'
+              "    $sdkVersion = if ($WindowsSdk) { $WindowsSdk } else { $env:WindowsSDKVersion.TrimEnd('\\') }\n"
+              '    $candidate = Join-Path $env:WindowsSdkDir "bin/$sdkVersion/x64/rc.exe"\n'
+              '    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $rc = $candidate }\n'
+              '}\n'
+              'if (-not $rc) {\n'
+              '    $rcCommand = Get-Command rc.exe -ErrorAction SilentlyContinue | Select-Object -First 1\n'
+              '    if ($rcCommand -and (Test-Path -LiteralPath $rcCommand.Source -PathType Leaf)) { $rc = $rcCommand.Source }\n'
+              '}\n'
+              'if (-not $rc) {\n'
+              "    $sdkBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'\n"
+              '    $rc = Get-ChildItem -LiteralPath $sdkBin -Directory | Sort-Object Name -Descending |\n'
+              "        ForEach-Object { Join-Path $_.FullName 'x64/rc.exe' } |\n"
+              '        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1\n'
+              '}\n'
+              '$missing = @()\n'
+              'if (-not (Test-Path -LiteralPath $rc)) { $missing += "Windows SDK rc.exe ($WindowsSdk)" }\n'
+              'if (-not (Test-Path -LiteralPath $msvcScript)) { $missing += "MSVC wrapper: $msvcScript" }\n'
+              'if ($missing.Count) { throw ("Missing Windows build prerequisites:`n - " + ($missing -join "`n - ")) }\n'
+              '\n'
+              'Write-Output "Visual Studio: $vsInstall"\n'
+              'Write-Output "Windows SDK rc.exe: $rc"\n'
+              'Write-Output "Bundle: $Bundle"\n'
+              'Write-Output "Update channel: $Channel"\n'
+              'if ($Check) {\n'
+              "    Write-Output 'Windows build prerequisites found.'\n"
+              '    exit 0\n'
+              '}\n'
+              '\n'
+              'if (-not $Dev) {\n'
+              "    $signingEnv = Join-Path $projectRoot 'signing/.env'\n"
+              '    $signingSettings = @{}\n'
+              '    if (Test-Path -LiteralPath $signingEnv -PathType Leaf) {\n'
+              '        foreach ($line in Get-Content -LiteralPath $signingEnv -Encoding UTF8) {\n'
+              "            if ($line -match '^\\s*(#|$)') { continue }\n"
+              "            if ($line -notmatch '^\\s*(TAURI_SIGNING_PRIVATE_KEY(?:_PASSWORD)?)\\s*=(.*)$') { continue }\n"
+              '            $value = $Matches[2].Trim()\n'
+              '            if ($value.Length -ge 2 -and (($value.StartsWith(\'"\') -and $value.EndsWith(\'"\')) -or ($value.StartsWith("\'") -and $value.EndsWith("\'")))) {\n'
+              '                $value = $value.Substring(1, $value.Length - 2)\n'
+              '            }\n'
+              '            $signingSettings[$Matches[1]] = $value\n'
+              '        }\n'
+              '    }\n'
+              "    if (-not $signingSettings.ContainsKey('TAURI_SIGNING_PRIVATE_KEY')) {\n"
+              "        $signingSettings.TAURI_SIGNING_PRIVATE_KEY = if ($env:TAURI_SIGNING_PRIVATE_KEY) { $env:TAURI_SIGNING_PRIVATE_KEY } else { 'signing/nodesend-updater.key' }\n"
+              '    }\n'
+              "    if (-not $signingSettings.ContainsKey('TAURI_SIGNING_PRIVATE_KEY_PASSWORD')) {\n"
+              "        $signingSettings.TAURI_SIGNING_PRIVATE_KEY_PASSWORD = if ($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) { $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD } else { '' }\n"
+              '    }\n'
+              '    $privateKeyPath = [string]$signingSettings.TAURI_SIGNING_PRIVATE_KEY\n'
+              '    if (-not [IO.Path]::IsPathRooted($privateKeyPath)) { $privateKeyPath = Join-Path $projectRoot $privateKeyPath }\n'
+              '    if (-not (Test-Path -LiteralPath $privateKeyPath -PathType Leaf)) { throw "Updater signing key not found: $privateKeyPath. Configure the release signing secrets." }\n'
+              '    $env:TAURI_SIGNING_PRIVATE_KEY = $privateKeyPath\n'
+              '    $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = [string]$signingSettings.TAURI_SIGNING_PRIVATE_KEY_PASSWORD\n'
+              "    $tauriConfig = Get-Content -LiteralPath (Join-Path $projectRoot 'src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json\n"
+              '    $env:NODESEND_UPDATER_PUBLIC_KEY = [string]$tauriConfig.plugins.updater.pubkey\n'
+              "    if (-not $env:NODESEND_UPDATER_PUBLIC_KEY.Trim()) { throw 'The updater public key is missing from src-tauri/tauri.conf.json. Configure the release signing secrets.' }\n"
+              '}\n'
+              '\n'
+              '# tauri-winres. Run the complete build in that same cmd.exe environment.\n'
+              '$env:NODESEND_VSWHERE = $vswhere\n'
+              '$env:NODESEND_WINDOWS_SDK = $WindowsSdk\n'
+              '$env:RC = $rc\n'
+              "$bundleArg = if ($Bundle -eq 'all') { 'nsis,msi' } else { $Bundle }\n"
+              "$profile = if ($Fast) { 'debug' } else { 'release' }\n"
+              "$rustTarget = @{ x86 = 'i686-pc-windows-msvc'; arm64 = 'aarch64-pc-windows-msvc' }[$Architecture]\n"
+              "$updaterPlatform = @{ x64 = 'windows-x86_64'; x86 = 'windows-i686'; arm64 = 'windows-aarch64' }[$Architecture]\n"
+              "$env:NODESEND_MSVC_ARCH = @{ x64 = 'x64'; x86 = 'x64_x86'; arm64 = 'x64_arm64' }[$Architecture]\n"
+              '$env:NODESEND_LINK_ARCH = $Architecture\n'
+              '$targetDirectory = if ($rustTarget) { "src-tauri/target/$rustTarget" } else { \'src-tauri/target\' }\n'
+              '$profileDir = Join-Path $projectRoot "$targetDirectory/$profile"\n'
+              '# GUI and CLI share nodesend.exe. Remove obsolete standalone CLI artifacts.\n'
+              'if (-not $Dev) {\n'
+              "    Get-ChildItem -LiteralPath $profileDir -Filter 'nodesend-cli*' -File -ErrorAction SilentlyContinue | Remove-Item -Force\n"
+              '}\n'
+              '$command = if ($Dev) { "`"$msvcScript`" npm.cmd run tauri -- dev" } else { "`"$msvcScript`" npm.cmd run tauri -- build --ci --bundles $bundleArg" }\n'
+              'if ($rustTarget) { $command += " --target $rustTarget" }\n'
+              "if ($Fast -and -not $Dev) { $command += ' --debug --config src-tauri/tauri.windows.fast.json' }\n"
+              'Push-Location $projectRoot\n'
+              'try {\n'
+              '    & cmd.exe /d /s /c $command\n'
+              '    if ($LASTEXITCODE -ne 0) { throw "Windows command failed (exit $LASTEXITCODE)." }\n'
+              '} finally {\n'
+              '    Pop-Location\n'
+              '}\n'
+              '\n'
+              'if ($Dev) { exit 0 }\n'
+              "$strayCli = @(Get-ChildItem -LiteralPath $profileDir -Filter 'nodesend-cli*' -File -ErrorAction SilentlyContinue)\n"
+              'if ($strayCli.Count) {\n'
+              '    throw ("Obsolete nodesend-cli artifact found; package only nodesend.exe:`n - " + (($strayCli | Select-Object -ExpandProperty FullName) -join "`n - "))\n'
+              '}\n'
+              "$bundleRoot = Join-Path $profileDir 'bundle'\n"
+              "$bundleKinds = if ($Bundle -eq 'all') { @('nsis', 'msi') } else { @($Bundle) }\n"
+              '$artifacts = @(foreach ($kind in $bundleKinds) {\n'
+              "    $extension = if ($kind -eq 'nsis') { '*.exe' } else { '*.msi' }\n"
+              '    Get-ChildItem -LiteralPath (Join-Path $bundleRoot $kind) -Filter $extension -File -ErrorAction Stop\n'
+              '})\n'
+              "# Keep Tauri's semver (0.1.1-build.80) for internal package metadata, but use\n"
+              '# the public release label (0.1.1.80) in distributable artifact filenames.\n'
+              "$versionData = Get-Content -LiteralPath (Join-Path $projectRoot 'version.json') -Raw | ConvertFrom-Json\n"
+              '$publicVersion = "$($versionData.version).$($versionData.build)"\n'
+              '$internalVersion = "$($versionData.version)-build.$($versionData.build)"\n'
+              'foreach ($artifact in $artifacts) {\n'
+              '    if ($artifact.Name.Contains($internalVersion)) {\n'
+              '        $newName = $artifact.Name.Replace($internalVersion, $publicVersion)\n'
+              '        $newPath = Join-Path $artifact.DirectoryName $newName\n'
+              '        $signature = "$($artifact.FullName).sig"\n'
+              '\n'
+              '        # Repeated builds may leave the same public-version filename behind.\n'
+              '        # Remove the stale destination first; Rename-Item cannot overwrite it.\n'
+              '        if (Test-Path -LiteralPath $newPath) {\n'
+              '            Remove-Item -LiteralPath $newPath -Force\n'
+              '        }\n'
+              '        if (Test-Path -LiteralPath "$newPath.sig") {\n'
+              '            Remove-Item -LiteralPath "$newPath.sig" -Force\n'
+              '        }\n'
+              '\n'
+              '        Rename-Item -LiteralPath $artifact.FullName -NewName $newName\n'
+              '        if (Test-Path -LiteralPath $signature) {\n'
+              '            Rename-Item -LiteralPath $signature -NewName "$newName.sig"\n'
+              '        }\n'
+              '    }\n'
+              '}\n'
+              '# Keep only the artifacts for the version built in this run. Older public-version\n'
+              '# filenames are not renamed above, so remove them and their signatures explicitly.\n'
+              'foreach ($kind in $bundleKinds) {\n'
+              "    $extension = if ($kind -eq 'nsis') { '*.exe' } else { '*.msi' }\n"
+              '    $kindDirectory = Join-Path $bundleRoot $kind\n'
+              '    $expectedMsiNames = @("NodeSend_${publicVersion}_x64.msi")\n'
+              "    if ($kind -eq 'msi') {\n"
+              '        $localizedMsi = Join-Path $kindDirectory "NodeSend_${publicVersion}_x64_en-US.msi"\n'
+              '        $multiMsi = Join-Path $kindDirectory $expectedMsiNames[0]\n'
+              "        pwsh -NoProfile -File (Join-Path $PSScriptRoot 'msi-language-ui.ps1') -Path $localizedMsi\n"
+              "        if ($LASTEXITCODE -ne 0) { throw 'Could not add the MSI language selection UI.' }\n"
+              '        Move-Item -LiteralPath $localizedMsi -Destination $multiMsi -Force\n'
+              '        # The Tauri-generated signature covers the MSI before the UI was added.\n'
+              '        foreach ($signature in @("$localizedMsi.sig", "$multiMsi.sig")) {\n'
+              '            if (Test-Path -LiteralPath $signature) { Remove-Item -LiteralPath $signature }\n'
+              '        }\n'
+              '    }\n'
+              '    Get-ChildItem -LiteralPath $kindDirectory -Filter $extension -File -ErrorAction SilentlyContinue |\n'
+              '        Where-Object {\n'
+              '            $obsolete = $_.Name -like \'NodeSend_*\' -and $_.Name -notlike "*${publicVersion}*"\n'
+              '            if ($kind -eq \'msi\' -and $_.Name -like "NodeSend_${publicVersion}_x64_*.msi") {\n'
+              '                $obsolete = $obsolete -or $_.Name -notin $expectedMsiNames\n'
+              '            }\n'
+              '            $obsolete\n'
+              '        } |\n'
+              '        ForEach-Object {\n'
+              '            $staleSignature = "$($_.FullName).sig"\n'
+              '            Remove-Item -LiteralPath $_.FullName -Force\n'
+              '            if (Test-Path -LiteralPath $staleSignature -PathType Leaf) {\n'
+              '                Remove-Item -LiteralPath $staleSignature -Force\n'
+              '            }\n'
+              '            Write-Output "Removed stale bundle: $($_.Name)"\n'
+              '        }\n'
+              '}\n'
+              '$artifacts = @(foreach ($kind in $bundleKinds) {\n'
+              "    $extension = if ($kind -eq 'nsis') { '*.exe' } else { '*.msi' }\n"
+              '    Get-ChildItem -LiteralPath (Join-Path $bundleRoot $kind) -Filter $extension -File -ErrorAction Stop\n'
+              '})\n'
+              '# Build outputs can inherit a Low mandatory label from the workspace. NSIS\n'
+              '# then runs at Low integrity and cannot create files in a normal user TEMP.\n'
+              '# Normalize only installer artifacts; never relabel the workspace or TEMP.\n'
+              'foreach ($artifact in $artifacts) {\n'
+              "    if ($artifact.Extension -ne '.exe') { continue }\n"
+              '    & icacls.exe $artifact.FullName /setintegritylevel M\n'
+              '    if ($LASTEXITCODE -ne 0) {\n'
+              '        throw "Installer was built, but its integrity label could not be set to Medium: $($artifact.FullName). Run the build from a normal user terminal."\n'
+              '    }\n'
+              '}\n'
+              "Write-Output 'Windows bundles:'\n"
+              '$artifacts | Select-Object FullName, Length, LastWriteTime\n'
+              '\n'
+              '# Generate the selected updater manifest from the signed NSIS installer. The\n'
+              '# manifest is served from GitCode raw first (see update-sources.json), and the\n'
+              '# installer is published to GitCode Releases by default.\n'
+              '# Override the download host with -UpdateDownloadBaseUrl or\n'
+              '# NODESEND_UPDATE_DOWNLOAD_BASE_URL for an intranet/CDN mirror.\n'
+              "if (-not $Fast -and ($bundleKinds -contains 'nsis')) {\n"
+              '    $installerName = "NodeSend_${publicVersion}_${Architecture}-setup.exe"\n'
+              "    $installer = @($artifacts | Where-Object { $_.Extension -eq '.exe' -and $_.Name -eq $installerName })\n"
+              '    if ($installer.Count -gt 0) {\n'
+              '        $installer = $installer[0]\n'
+              '        $signaturePath = "$($installer.FullName).sig"\n'
+              '        if (-not (Test-Path -LiteralPath $signaturePath -PathType Leaf)) {\n'
+              '            throw "Cannot generate updater manifest: installer signature was not found: $signaturePath"\n'
+              '        }\n'
+              '        $signatureText = (Get-Content -LiteralPath $signaturePath -Raw).Trim()\n'
+              '        if (-not $signatureText) { throw "Cannot generate updater manifest: installer signature is empty: $signaturePath" }\n'
+              '\n'
+              '        $downloadBase = if ($UpdateDownloadBaseUrl.Trim()) {\n'
+              "            $UpdateDownloadBaseUrl.Trim().TrimEnd('/')\n"
+              '        } elseif ($env:NODESEND_UPDATE_DOWNLOAD_BASE_URL -and $env:NODESEND_UPDATE_DOWNLOAD_BASE_URL.Trim()) {\n'
+              "            $env:NODESEND_UPDATE_DOWNLOAD_BASE_URL.Trim().TrimEnd('/')\n"
+              '        } else {\n'
+              '            "https://gitcode.com/picdupe/NodeSend/releases/download/v$($versionData.version)"\n'
+              '        }\n'
+              '        $githubDownloadBase = if ($env:NODESEND_GITHUB_UPDATE_DOWNLOAD_BASE_URL -and $env:NODESEND_GITHUB_UPDATE_DOWNLOAD_BASE_URL.Trim()) {\n'
+              "            $env:NODESEND_GITHUB_UPDATE_DOWNLOAD_BASE_URL.Trim().TrimEnd('/')\n"
+              '        } else {\n'
+              '            "https://github.com/picdupe/NodeSend/releases/download/v$($versionData.version)"\n'
+              '        }\n'
+              '        $downloadUri = $null\n'
+              '        if (-not [Uri]::TryCreate("$downloadBase/$($installer.Name)", [UriKind]::Absolute, [ref]$downloadUri) -or $downloadUri.Scheme -notin @(\'http\', \'https\')) {\n'
+              "            throw 'Updater download URL must be a valid HTTP or HTTPS URL. Set -UpdateDownloadBaseUrl or NODESEND_UPDATE_DOWNLOAD_BASE_URL.'\n"
+              '        }\n'
+              '\n'
+              '        $manifestPath = Join-Path $projectRoot "updates/$Channel/latest.json"\n'
+              '        $manifestDirectory = Split-Path -Parent $manifestPath\n'
+              '        New-Item -ItemType Directory -Path $manifestDirectory -Force | Out-Null\n'
+              "        $tuningPath = Join-Path $projectRoot 'src-tauri/src/tuning.rs'\n"
+              "        $protocolMatch = [regex]::Match((Get-Content -LiteralPath $tuningPath -Raw), '(?m)^\\s*pub\\(crate\\)\\s+const\\s+PROTOCOL_VERSION:\\s*u16\\s*=\\s*(\\d+);')\n"
+              '        if (-not $protocolMatch.Success) { throw "Cannot read the transfer protocol version from $tuningPath." }\n'
+              '        $protocolVersion = [int]$protocolMatch.Groups[1].Value\n'
+              '\n'
+              '        # Keep platform entries produced by other OS build scripts when they\n'
+              '        # target the exact same release version/build. A different version\n'
+              '        # starts a clean manifest so stale platform artifacts are not retained.\n'
+              '        $platforms = [ordered]@{}\n'
+              '        $androidUpdate = $null\n'
+              "        $releaseNotes = ''\n"
+              '        if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {\n'
+              '            try {\n'
+              '                $existingManifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json\n'
+              '                if ([string]$existingManifest.version -eq $internalVersion -and $null -ne $existingManifest.platforms) {\n'
+              '                    foreach ($property in $existingManifest.platforms.PSObject.Properties) {\n'
+              '                        $platforms[$property.Name] = $property.Value\n'
+              '                    }\n'
+              '                    if ($null -ne $existingManifest.android) { $androidUpdate = $existingManifest.android }\n'
+              '                    if ($null -ne $existingManifest.notes) { $releaseNotes = [string]$existingManifest.notes }\n'
+              '                    Write-Output "Merging updater manifest for existing version/build: $internalVersion"\n'
+              '                }\n'
+              '            } catch {\n'
+              '                throw "Cannot merge existing updater manifest \'$manifestPath\'. Fix or remove the invalid JSON before building. $($_.Exception.Message)"\n'
+              '            }\n'
+              '        }\n'
+              '        $platforms[$updaterPlatform] = [ordered]@{\n'
+              '            signature = $signatureText\n'
+              '            url = $downloadUri.AbsoluteUri\n'
+              '            fallback_urls = @("$githubDownloadBase/$($installer.Name)")\n'
+              '        }\n'
+              '        $manifest = [ordered]@{\n'
+              '            version = $internalVersion\n'
+              '            protocol_version = $protocolVersion\n'
+              '            notes = $releaseNotes\n'
+              '            platforms = $platforms\n'
+              '            release_page_url = "https://gitcode.com/picdupe/NodeSend/releases"\n'
+              '        }\n'
+              '        if ($null -ne $androidUpdate) { $manifest.android = $androidUpdate }\n'
+              '        # ConvertTo-Json is supported by both Windows PowerShell 5.1 and\n'
+              '        # PowerShell 7. Normalize its output with Python so Windows and Android\n'
+              '        # builds always serialize the shared manifest with identical formatting.\n'
+              '        $manifestJson = $manifest | ConvertTo-Json -Depth 8\n'
+              '        [System.IO.File]::WriteAllText($manifestPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))\n'
+              '        & $python.Source -c "import json, pathlib, sys; p=pathlib.Path(sys.argv[1]); data=json.loads(p.read_text(encoding=\'utf-8-sig\')); p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + \'\\n\', encoding=\'utf-8\')" $manifestPath\n'
+              '        if ($LASTEXITCODE -ne 0) { throw "Could not normalize or validate updater manifest JSON: $manifestPath" }\n'
+              '        Write-Output "Updater manifest generated ($Channel): $manifestPath"\n'
+              '        Write-Output "Installer download URL: $($downloadUri.AbsoluteUri)"\n'
+              '    } else {\n'
+              "        Write-Output 'Updater manifest skipped: no renamed NSIS installer was found.'\n"
+              '    }\n'
+              '}\n'
+          )
+          (tools / 'windows.ps1').write_bytes(source.encode('utf-8-sig'))
+          source = (
+              '@echo off\n'
+              'setlocal\n'
+              'rem Initialize a matching x64 compiler and SDK for this command only.\n'
+              'rem Override NODESEND_WINDOWS_SDK to use another installed SDK version.\n'
+              'if not defined NODESEND_VSWHERE set "NODESEND_VSWHERE=%ProgramFiles(x86)%\\Microsoft Visual Studio\\Installer\\vswhere.exe"\n'
+              'if not exist "%NODESEND_VSWHERE%" (\n'
+              '  echo Visual Studio Installer / vswhere.exe was not found. 1>&2\n'
+              '  exit /b 1\n'
+              ')\n'
+              'for /f "usebackq tokens=*" %%i in (`"%NODESEND_VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "NODESEND_VS=%%i"\n'
+              'if not defined NODESEND_VS (\n'
+              '  echo Visual Studio C++ build tools were not found. 1>&2\n'
+              '  exit /b 1\n'
+              ')\n'
+              'if not defined NODESEND_MSVC_ARCH set "NODESEND_MSVC_ARCH=x64"\n'
+              'if not defined NODESEND_LINK_ARCH set "NODESEND_LINK_ARCH=x64"\n'
+              'if defined NODESEND_WINDOWS_SDK (\n'
+              '  call "%NODESEND_VS%\\VC\\Auxiliary\\Build\\vcvarsall.bat" %NODESEND_MSVC_ARCH% %NODESEND_WINDOWS_SDK%\n'
+              ') else (\n'
+              '  call "%NODESEND_VS%\\VC\\Auxiliary\\Build\\vcvarsall.bat" %NODESEND_MSVC_ARCH%\n'
+              ')\n'
+              'if errorlevel 1 exit /b 1\n'
+              "rem Tauri's winres helper checks RC explicitly instead of searching PATH.\n"
+              'if not defined RC for /f "delims=" %%i in (\'where.exe rc.exe 2^>nul\') do if not defined RC set "RC=%%i"\n'
+              'if not defined RC (\n'
+              '  echo Windows SDK rc.exe was not found. Add the installed SDK tools to PATH or set RC explicitly. 1>&2\n'
+              '  exit /b 1\n'
+              ')\n'
+              'set "RUSTC_LINKER=%NODESEND_VS%\\VC\\Tools\\MSVC\\%VCToolsVersion%\\bin\\Hostx64\\%NODESEND_LINK_ARCH%\\link.exe"\n'
+              'if not exist "%RC%" goto missing_rc\n'
+              'if "%~1"=="" (\n'
+              '  echo Usage: scripts\\msvc.cmd cargo test --manifest-path src-tauri/Cargo.toml\n'
+              '  exit /b 0\n'
+              ')\n'
+              'call %*\n'
+              'exit /b %errorlevel%\n'
+              '\n'
+              ':missing_rc\n'
+              'echo Windows SDK rc.exe was not found at "%RC%". 1>&2\n'
+              'exit /b 1\n'
+          )
+          (tools / 'msvc.cmd').write_bytes(source.encode('utf-8'))
+          source = (
+              'param([Parameter(Mandatory)][string]$Path)\n'
+              "$ErrorActionPreference = 'Stop'\n"
+              '\n'
+              '$installer = New-Object -ComObject WindowsInstaller.Installer\n'
+              '$database = $installer.OpenDatabase((Resolve-Path -LiteralPath $Path).Path, 1)\n'
+              '\n'
+              'function Write-MsiRow([string]$Table, [string[]]$Columns, [object[]]$Values) {\n'
+              "    $columnSql = ($Columns | ForEach-Object { '`' + $_ + '`' }) -join ','\n"
+              "    $parameters = ($Columns | ForEach-Object { '?' }) -join ','\n"
+              "    $view = $database.OpenView(('INSERT INTO `{0}` ({1}) VALUES ({2})' -f $Table, $columnSql, $parameters))\n"
+              '    $record = $installer.CreateRecord($Values.Count)\n'
+              '    for ($index = 0; $index -lt $Values.Count; $index++) {\n'
+              '        if ($Values[$index] -is [int]) { $record.IntegerData($index + 1) = $Values[$index] }\n'
+              '        else { $record.StringData($index + 1) = [string]$Values[$index] }\n'
+              '    }\n'
+              '    $view.Execute($record)\n'
+              '    $view.Close()\n'
+              '}\n'
+              '\n'
+              "function Add-Control($Dialog, $Id, $Type, [int]$X, [int]$Y, [int]$Width, [int]$Height, $Text, $Next, $Property = '', [int]$Attributes = 3) {\n"
+              "    Write-MsiRow Control @('Dialog_','Control','Type','X','Y','Width','Height','Attributes','Text','Control_Next','Property') @($Dialog,$Id,$Type,$X,$Y,$Width,$Height,$Attributes,$Text,$Next,$Property)\n"
+              '}\n'
+              '\n'
+              "function Add-Event($Dialog, $Control, $Event, $Argument, [int]$Order = 1, $Condition = '1') {\n"
+              "    Write-MsiRow ControlEvent @('Dialog_','Control_','Event','Argument','Condition','Ordering') @($Dialog,$Control,$Event,$Argument,$Condition,$Order)\n"
+              '}\n'
+              '\n'
+              '$languages = @(\n'
+              "    @{ key='ZhCN'; label='简体中文'; title='安装 NodeSend'; prompt='准备安装 NodeSend。单击“安装”继续。'; install='安装'; back='返回'; cancel='取消' },\n"
+              "    @{ key='ZhTW'; label='繁體中文'; title='安裝 NodeSend'; prompt='準備安裝 NodeSend。按一下「安裝」繼續。'; install='安裝'; back='返回'; cancel='取消' },\n"
+              "    @{ key='EnUS'; label='English'; title='Install NodeSend'; prompt='NodeSend is ready to install. Select Install to continue.'; install='Install'; back='Back'; cancel='Cancel' },\n"
+              "    @{ key='JaJP'; label='日本語'; title='NodeSend のインストール'; prompt='インストールの準備ができました。「インストール」を選択してください。'; install='インストール'; back='戻る'; cancel='キャンセル' }\n"
+              ')\n'
+              '\n'
+              '$temp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())\n'
+              'New-Item -ItemType Directory -Path $temp | Out-Null\n'
+              'try {\n'
+              '    [IO.File]::WriteAllText((Join-Path $temp \'_ForceCodepage.idt\'), "`r`n`r`n65001`t_ForceCodepage`r`n", [Text.Encoding]::ASCII)\n'
+              "    $database.Import($temp, '_ForceCodepage.idt')\n"
+              '} finally {\n'
+              "    Remove-Item -LiteralPath (Join-Path $temp '_ForceCodepage.idt') -ErrorAction SilentlyContinue\n"
+              '    Remove-Item -LiteralPath $temp\n'
+              '}\n'
+              '\n'
+              "$picker = 'NodeSendInstallLanguage'\n"
+              "Write-MsiRow Property @('Property','Value') @('NODESENDUILANGUAGE','EnUS')\n"
+              "Write-MsiRow Dialog @('Dialog','HCentering','VCentering','Width','Height','Attributes','Title','Control_First','Control_Default','Control_Cancel') @($picker,50,50,370,270,3,'[ProductName] Setup','Language','Next','Cancel')\n"
+              '# Reuse the stock WiX banner and separators from the destination page.\n'
+              "$chrome = $database.OpenView('SELECT `Control`, `Type`, `X`, `Y`, `Width`, `Height`, `Attributes`, `Text` FROM `Control` WHERE `Dialog_` = ''InstallDirDlg''')\n"
+              '$chrome.Execute()\n'
+              'try {\n'
+              '    while ($record = $chrome.Fetch()) {\n'
+              '        $name = $record.StringData(1)\n'
+              "        if ($name -notin @('BannerBitmap', 'BannerLine', 'BottomLine')) { continue }\n"
+              "        Write-MsiRow Control @('Dialog_','Control','Type','X','Y','Width','Height','Attributes','Text') @(\n"
+              '            $picker,$name,$record.StringData(2),$record.IntegerData(3),$record.IntegerData(4),\n'
+              '            $record.IntegerData(5),$record.IntegerData(6),$record.IntegerData(7),$record.StringData(8)\n'
+              '        )\n'
+              '    }\n'
+              '} finally { $chrome.Close() }\n'
+              "Add-Control $picker 'Title' 'Text' 15 6 260 16 '{\\WixUI_Font_Title}Installation language' '' -Attributes 196611\n"
+              "Add-Control $picker 'Description' 'Text' 25 23 295 16 'Choose the language for NodeSend Setup.' '' -Attributes 196611\n"
+              "Add-Control $picker 'LanguageLabel' 'Text' 20 177 330 15 'Language' ''\n"
+              "Write-MsiRow Control @('Dialog_','Control','Type','X','Y','Width','Height','Attributes','Control_Next','Property') @($picker,'Language','ComboBox',20,195,330,18,131075,'Back','NODESENDUILANGUAGE')\n"
+              "Add-Control $picker 'Back' 'PushButton' 180 243 56 17 'Back' 'Next'\n"
+              "Add-Control $picker 'Next' 'PushButton' 236 243 56 17 'Next' 'Cancel'\n"
+              "Add-Control $picker 'Cancel' 'PushButton' 304 243 56 17 'Cancel' 'Language'\n"
+              "Add-Event $picker 'Back' 'NewDialog' 'WelcomeDlg'\n"
+              "Add-Event $picker 'Cancel' 'SpawnDialog' 'CancelDlg'\n"
+              "if ($database.TablePersistent('ComboBox') -ne 1) {\n"
+              "    $view = $database.OpenView('CREATE TABLE `ComboBox` (`Property` CHAR(72) NOT NULL, `Order` SHORT NOT NULL, `Value` CHAR(64) NOT NULL, `Text` CHAR(64) LOCALIZABLE PRIMARY KEY `Property`, `Order`)')\n"
+              '    $view.Execute()\n'
+              '    $view.Close()\n'
+              '}\n'
+              "$view = $database.OpenView('DELETE FROM `ControlEvent` WHERE `Dialog_` = ''WelcomeDlg'' AND `Control_` = ''Next'' AND `Event` = ''NewDialog''')\n"
+              '$view.Execute()\n'
+              '$view.Close()\n'
+              "Add-Event 'WelcomeDlg' 'Next' 'NewDialog' 'VerifyReadyDlg' 1 'Installed AND PATCH'\n"
+              "Add-Event 'WelcomeDlg' 'Next' 'NewDialog' $picker 2 'NOT Installed'\n"
+              "$view = $database.OpenView('DELETE FROM `ControlEvent` WHERE `Dialog_` = ''InstallDirDlg'' AND `Control_` = ''Back'' AND `Event` = ''NewDialog''')\n"
+              '$view.Execute()\n'
+              '$view.Close()\n'
+              "Add-Event 'InstallDirDlg' 'Back' 'NewDialog' $picker\n"
+              '$destinationText = @{\n'
+              "    ZhCN = @('目标文件夹','选择 NodeSend 的安装位置。','更改…','上一步','下一步','取消','NodeSend 安装位置：')\n"
+              "    ZhTW = @('目的資料夾','選擇 NodeSend 的安裝位置。','變更…','上一步','下一步','取消','NodeSend 安裝位置：')\n"
+              "    EnUS = @('Destination Folder','Choose where to install NodeSend.','Change…','Back','Next','Cancel','Install NodeSend to:')\n"
+              "    JaJP = @('インストール先','NodeSend のインストール先を選択してください。','変更…','戻る','次へ','キャンセル','NodeSend のインストール先：')\n"
+              '}\n'
+              "$controls = @('Title','Description','ChangeFolder','Back','Next','Cancel','FolderLabel')\n"
+              'for ($index = 0; $index -lt $controls.Count; $index++) {\n'
+              '    $control = $controls[$index]\n'
+              '    $property = "NODESENDTEXT$($control.ToUpperInvariant())"\n'
+              "    $query = 'UPDATE `Control` SET `Text` = ''[{0}]'' WHERE `Dialog_` = ''InstallDirDlg'' AND `Control` = ''{1}'''\n"
+              "    if ($control -eq 'Title') {\n"
+              "        $query = $query.Replace('''[{0}]''', '''{{\\WixUI_Font_Title}}[{0}]''')\n"
+              '    }\n'
+              '    $view = $database.OpenView(($query -f $property, $control))\n'
+              '    $view.Execute()\n'
+              '    $view.Close()\n'
+              '    foreach ($language in $languages) {\n'
+              '        Add-Event $picker \'Next\' "[$property]" $destinationText[$language.key][$index] ($index + 1) (\'NOT Installed AND NODESENDUILANGUAGE = "{0}"\' -f $language.key)\n'
+              '    }\n'
+              '}\n'
+              'for ($index = 0; $index -lt $languages.Count; $index++) {\n'
+              '    $language = $languages[$index]\n'
+              "    Write-MsiRow ComboBox @('Property','Order','Value','Text') @('NODESENDUILANGUAGE',($index + 1),$language.key,$language.label)\n"
+              '}\n'
+              "Add-Event $picker 'Next' 'NewDialog' 'InstallDirDlg' 10 'NOT Installed'\n"
+              '$readyText = @{\n'
+              "    ZhCN = @('准备安装 NodeSend','单击“安装”开始安装。单击“上一步”检查设置，或单击“取消”退出。','安装','上一步','取消')\n"
+              "    ZhTW = @('準備安裝 NodeSend','按一下「安裝」開始。按「上一步」檢查設定，或按「取消」退出。','安裝','上一步','取消')\n"
+              "    EnUS = @('Ready to install NodeSend','Click Install to begin. Click Back to review your settings or Cancel to exit.','Install','Back','Cancel')\n"
+              "    JaJP = @('NodeSend をインストールする準備ができました','「インストール」で開始します。「戻る」で設定を確認し、「キャンセル」で終了します。','インストール','戻る','キャンセル')\n"
+              '}\n'
+              '$readyControls = [ordered]@{ InstallTitle=0; InstallText=1; Install=2; InstallNoShield=2; Back=3; Cancel=4 }\n'
+              '$defaults = $readyText.EnUS\n'
+              'foreach ($control in $readyControls.Keys) {\n'
+              '    $index = $readyControls[$control]\n'
+              '    $property = "NODESENDREADY$($control.ToUpperInvariant())"\n'
+              "    Write-MsiRow Property @('Property','Value') @($property,$defaults[$index])\n"
+              '    $text = "[$property]"\n'
+              "    if ($control -eq 'InstallTitle') { $text = '{\\WixUI_Font_Title}' + $text }\n"
+              "    $view = $database.OpenView(('UPDATE `Control` SET `Text` = ''{0}'' WHERE `Dialog_` = ''VerifyReadyDlg'' AND `Control` = ''{1}''' -f $text,$control))\n"
+              '    $view.Execute()\n'
+              '    $view.Close()\n'
+              '    foreach ($language in $languages) {\n'
+              '        Add-Event $picker \'Next\' "[$property]" $readyText[$language.key][$index] 8 (\'NOT Installed AND NODESENDUILANGUAGE = "{0}"\' -f $language.key)\n'
+              '    }\n'
+              '}\n'
+              '$database.Commit()\n'
+          )
+          (tools / 'msi-language-ui.ps1').write_bytes(source.encode('utf-8-sig'))
+          source = (
+              'param(\n'
+              '    [switch]$Check,\n'
+              '    [switch]$Debug,\n'
+              '    [switch]$Fast,\n'
+              "    [Alias('Target')]\n"
+              "    [ValidateSet('arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64', 'universal')]\n"
+              "    [string]$Architecture = '',\n"
+              "    [ValidateSet('stable', 'test')]\n"
+              "    [string]$Channel = 'stable',\n"
+              "    [string]$JavaHome = ''\n"
+              ')\n'
+              '\n'
+              "$ErrorActionPreference = 'Stop'\n"
+              '$fastBuild = $Fast -or $Debug\n'
+              '$architectureMap = [ordered]@{\n'
+              "    'arm64-v8a' = 'aarch64'\n"
+              "    'armeabi-v7a' = 'armv7'\n"
+              "    'x86' = 'i686'\n"
+              "    'x86_64' = 'x86_64'\n"
+              "    'universal' = ''\n"
+              '}\n'
+              '$architectures = if ($Architecture) { @($Architecture) } else { @($architectureMap.Keys) }\n'
+              '$projectRoot = Split-Path $PSScriptRoot -Parent\n'
+              "$versionScript = Join-Path $PSScriptRoot 'version.py'\n"
+              '$python = Get-Command python -ErrorAction SilentlyContinue\n'
+              "if (-not $python) { throw 'Python 3 is required to synchronize the release version. Install Python and ensure python.exe is on PATH.' }\n"
+              '$versionAction = & $python.Source $versionScript sync\n'
+              "if ($LASTEXITCODE -ne 0) { throw 'Could not synchronize NodeSend version metadata.' }\n"
+              'Write-Output $versionAction\n'
+              "$properties = Join-Path $projectRoot 'src-tauri/gen/android/local.properties'\n"
+              '$sdkRoot = $null\n'
+              'if (Test-Path -LiteralPath $properties) {\n'
+              "    $sdkLine = Get-Content -LiteralPath $properties | Where-Object { $_ -match '^sdk\\.dir=' } | Select-Object -First 1\n"
+              "    if ($sdkLine) { $sdkRoot = $sdkLine.Substring('sdk.dir='.Length).Trim() }\n"
+              '}\n'
+              'if (-not $sdkRoot) {\n'
+              '    $sdkRoot = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } elseif ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $null }\n'
+              "    if (-not $sdkRoot) { throw 'Android SDK path is not configured. Set ANDROID_SDK_ROOT or ANDROID_HOME, or provide sdk.dir in src-tauri/gen/android/local.properties.' }\n"
+              "    $sdkRoot = $sdkRoot -replace '\\\\', '/'\n"
+              '    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $properties) | Out-Null\n'
+              '    Set-Content -LiteralPath $properties -Value "sdk.dir=$sdkRoot" -Encoding ASCII\n'
+              '    Write-Output "Created Android local.properties: sdk.dir=$sdkRoot"\n'
+              '}\n'
+              '$sdkRoot = (Resolve-Path -LiteralPath $sdkRoot).Path\n'
+              '$JavaHome = if ($JavaHome) { $JavaHome } elseif ($env:JAVA_HOME) { $env:JAVA_HOME } else {\n'
+              '    $javaCommand = Get-Command java.exe -ErrorAction SilentlyContinue | Select-Object -First 1\n'
+              '    if ($javaCommand) { Split-Path (Split-Path $javaCommand.Source -Parent) -Parent } else { $null }\n'
+              '}\n'
+              "if (-not $JavaHome) { throw 'JDK 21 was not found. Set JAVA_HOME or add the JDK bin directory to PATH.' }\n"
+              '$JavaHome = (Resolve-Path -LiteralPath $JavaHome).Path\n'
+              '$missing = @()\n'
+              'if (-not (Test-Path "$JavaHome/bin/java.exe")) { $missing += "Java: $JavaHome" }\n'
+              'if (Test-Path "$JavaHome/release") {\n'
+              '    $javaRelease = Get-Content -LiteralPath "$JavaHome/release"\n'
+              '    if (-not ($javaRelease -match \'^JAVA_VERSION="21(?:\\.|\\")\')) {\n'
+              '        $missing += "JDK 21 required: $JavaHome"\n'
+              '    }\n'
+              '}\n'
+              'if (-not (Test-Path "$sdkRoot/platforms/android-36/android.jar")) {\n'
+              "    $missing += 'Android SDK Platform 36'\n"
+              '}\n'
+              'if (-not (Test-Path "$sdkRoot/build-tools/35.0.0/aapt2.exe")) { $missing += \'Android SDK Build-Tools 35.0.0\' }\n'
+              "$gradleConfig = Get-Content -Raw (Join-Path $projectRoot 'src-tauri/gen/android/app/build.gradle.kts')\n"
+              'if ($gradleConfig -match \'ndkVersion\\s*=\\s*"([\\d.]+)"\') {\n'
+              '    $ndkVersion = $Matches[1]\n'
+              '} else {\n'
+              "    $ndkVersion = (Get-ChildItem -LiteralPath (Join-Path $sdkRoot 'ndk') -Directory -ErrorAction SilentlyContinue |\n"
+              '        Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name)\n'
+              "    if (-not $ndkVersion) { throw 'No Android NDK installation found in the selected SDK.' }\n"
+              '    Write-Output "Using installed NDK: $ndkVersion"\n'
+              '}\n'
+              '$ndkRoot = Join-Path $sdkRoot "ndk/$ndkVersion"\n'
+              "foreach ($component in @('source.properties', 'toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe', 'toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/include/sys/cdefs.h')) {\n"
+              '    $file = Get-Item -LiteralPath (Join-Path $ndkRoot $component) -ErrorAction SilentlyContinue\n'
+              '    if (-not $file -or $file.Length -eq 0) { $missing += "NDK $ndkVersion : $component missing or empty" }\n'
+              '}\n'
+              'Write-Output "Android SDK: $sdkRoot"\n'
+              'Write-Output "Android API: 36; NDK: $ndkRoot; Java: $JavaHome"\n'
+              'Write-Output "Update channel: $Channel"\n'
+              'if ($missing.Count) {\n'
+              '    throw ("Missing build prerequisites in the selected SDK:`n - " + ($missing -join "`n - "))\n'
+              '}\n'
+              "if ($Check) { Write-Output 'Android build prerequisites found.'; exit 0 }\n"
+              '\n'
+              '# Scope the Android toolchain to this build; never inherit a retired NDK path.\n'
+              "$buildTemp = Join-Path $projectRoot 'src-tauri/target/android-build-tmp'\n"
+              'New-Item -ItemType Directory -Force -Path $buildTemp | Out-Null\n'
+              '# LLVM uses TMP/TEMP/TMPDIR for assembly intermediates. Keep all three in a\n'
+              '# writable project directory instead of inheriting an inaccessible user temp.\n'
+              "$tempProbe = Join-Path $buildTemp ([Guid]::NewGuid().ToString() + '.tmp')\n"
+              'try {\n'
+              "    [IO.File]::WriteAllText($tempProbe, 'NodeSend build temp check')\n"
+              '} finally {\n'
+              '    if (Test-Path -LiteralPath $tempProbe) { Remove-Item -LiteralPath $tempProbe -Force }\n'
+              '}\n'
+              '$environment = @{\n'
+              '    TMP = $buildTemp\n'
+              '    TEMP = $buildTemp\n'
+              '    TMPDIR = $buildTemp\n'
+              '    ANDROID_HOME = $sdkRoot\n'
+              '    ANDROID_SDK_ROOT = $sdkRoot\n'
+              '    ANDROID_NDK_HOME = $ndkRoot\n'
+              '    NDK_HOME = $ndkRoot\n'
+              '    NDK_ROOT = $ndkRoot\n'
+              '    JAVA_HOME = $JavaHome\n'
+              '    PATH = "$JavaHome\\bin;$env:PATH"\n'
+              '}\n'
+              "$signingEnv = Join-Path $projectRoot 'signing/.env'\n"
+              '# Both variants must use the SAME signing identity to support replacement installs.\n'
+              '& {\n'
+              "    $signingKeys = @('NODESEND_KEYSTORE', 'NODESEND_KEY_ALIAS', 'NODESEND_STORE_PASSWORD', 'NODESEND_KEY_PASSWORD')\n"
+              '    foreach ($key in $signingKeys) {\n'
+              "        $environment[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')\n"
+              '    }\n'
+              '    if (Test-Path -LiteralPath $signingEnv) {\n'
+              '        foreach ($line in Get-Content -LiteralPath $signingEnv -Encoding UTF8) {\n'
+              "            if ($line -match '^\\s*(#|$)') { continue }\n"
+              "            if ($line -notmatch '^\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*=(.*)$') { throw 'Invalid entry in signing/.env.' }\n"
+              '            $key = $Matches[1]\n'
+              '            $value = $Matches[2].Trim()\n'
+              "            if ($key -in @('TAURI_SIGNING_PRIVATE_KEY', 'TAURI_SIGNING_PRIVATE_KEY_PASSWORD')) { continue }\n"
+              '            if ($key -notin $signingKeys) { throw "Unsupported signing setting: $key" }\n'
+              '            if ($value.Length -ge 2 -and (($value.StartsWith(\'"\') -and $value.EndsWith(\'"\')) -or ($value.StartsWith("\'") -and $value.EndsWith("\'")))) {\n'
+              '                $value = $value.Substring(1, $value.Length - 2)\n'
+              '            }\n'
+              '            $environment[$key] = $value\n'
+              '        }\n'
+              '    }\n'
+              "    if (-not $environment.NODESEND_KEY_ALIAS) { $environment.NODESEND_KEY_ALIAS = 'nodesend' }\n"
+              '    if (-not $environment.NODESEND_KEY_PASSWORD) { $environment.NODESEND_KEY_PASSWORD = $environment.NODESEND_STORE_PASSWORD }\n'
+              '    foreach ($key in $signingKeys) {\n'
+              '        if (-not $environment[$key]) { throw "Fill $key in signing/.env before building either variant; debug signing would prevent upgrades." }\n'
+              '    }\n'
+              '    if (-not [IO.Path]::IsPathRooted($environment.NODESEND_KEYSTORE)) {\n'
+              '        $environment.NODESEND_KEYSTORE = Join-Path $projectRoot $environment.NODESEND_KEYSTORE\n'
+              '    }\n'
+              "    if (-not (Test-Path -LiteralPath $environment.NODESEND_KEYSTORE -PathType Leaf)) { throw 'Signing keystore not found; check signing/.env.' }\n"
+              '}\n'
+              '$previous = @{}\n'
+              'foreach ($key in $environment.Keys) {\n'
+              "    $previous[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')\n"
+              "    [Environment]::SetEnvironmentVariable($key, $environment[$key], 'Process')\n"
+              '}\n'
+              'Push-Location $projectRoot\n'
+              'try {\n'
+              "    & (Join-Path $PSScriptRoot 'icons.ps1')\n"
+              '    & npm.cmd run build\n'
+              "    if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed.' }\n"
+              "    $variant = if ($fastBuild) { 'debug' } else { 'release' }\n"
+              "    $outputRoot = Join-Path $projectRoot 'src-tauri/gen/android/app/build/outputs'\n"
+              "    $releaseRoot = Join-Path $projectRoot 'dist/Android'\n"
+              '    # Windows paths are case-insensitive, so New-Item -Force does not correct\n'
+              '    # the on-disk casing of an existing `dist/android` directory. Rename it\n'
+              '    # through a temporary sibling to ensure the published directory is `Android`.\n'
+              "    $distRoot = Join-Path $projectRoot 'dist'\n"
+              '    $existingReleaseRoot = Get-ChildItem -LiteralPath $distRoot -Directory -ErrorAction SilentlyContinue |\n'
+              "        Where-Object { $_.Name -ieq 'android' } | Select-Object -First 1\n"
+              "    if ($existingReleaseRoot -and $existingReleaseRoot.Name -cne 'Android') {\n"
+              "        $temporaryReleaseRoot = Join-Path $distRoot ('.android-case-' + [Guid]::NewGuid().ToString('N'))\n"
+              '        Move-Item -LiteralPath $existingReleaseRoot.FullName -Destination $temporaryReleaseRoot\n'
+              '        Move-Item -LiteralPath $temporaryReleaseRoot -Destination $releaseRoot\n'
+              '    }\n'
+              '    New-Item -ItemType Directory -Force -Path $releaseRoot | Out-Null\n'
+              '    $builtApks = @{}\n'
+              '    foreach ($architectureName in $architectures) {\n'
+              '        $rustTarget = $architectureMap[$architectureName]\n'
+              "        $arguments = @('run', 'tauri', '--', 'android', 'build', '--config', 'src-tauri/tauri.android.package.json')\n"
+              '        if ($rustTarget) {\n'
+              "            $arguments += @('--target', $rustTarget, '--split-per-abi')\n"
+              '        }\n'
+              "        if ($fastBuild) { $arguments += @('--debug', '--apk') }\n"
+              '        Write-Output "Building Android architecture: $architectureName"\n'
+              '        & npm.cmd @arguments\n'
+              '        if ($LASTEXITCODE -ne 0) { throw "Android build failed for \'$architectureName\' (exit $LASTEXITCODE)." }\n'
+              '\n'
+              "        $apkFiles = @(Get-ChildItem -LiteralPath $outputRoot -Recurse -File -Filter '*.apk' -ErrorAction SilentlyContinue |\n"
+              '            Where-Object { $_.FullName -match "(?i)[/\\\\]$variant[/\\\\]" -and $_.Name -notlike \'NodeSend_*\' })\n'
+              "        if ($architectureName -eq 'universal') {\n"
+              "            $candidates = @($apkFiles | Where-Object { $_.FullName -match '(?i)[/\\\\]apk[/\\\\]universal[/\\\\]' })\n"
+              '        } else {\n'
+              '            $pathPattern = switch ($architectureName) {\n'
+              "                'arm64-v8a' { '(?i)[/\\\\](arm64-v8a|aarch64|arm64)[/\\\\]' }\n"
+              "                'armeabi-v7a' { '(?i)[/\\\\](armeabi-v7a|armv7|arm)[/\\\\]' }\n"
+              "                'x86_64' { '(?i)[/\\\\]x86_64[/\\\\]' }\n"
+              "                'x86' { '(?i)[/\\\\](x86|i686)[/\\\\]' }\n"
+              '            }\n'
+              '            $candidates = @($apkFiles | Where-Object { $_.FullName -match $pathPattern })\n'
+              '        }\n'
+              '        if ($candidates.Count -ne 1) {\n'
+              '            throw "Expected exactly one $variant APK for \'$architectureName\', found $($candidates.Count). Inspect $outputRoot."\n'
+              '        }\n'
+              '\n'
+              '        Add-Type -AssemblyName System.IO.Compression.FileSystem\n'
+              '        $archive = [System.IO.Compression.ZipFile]::OpenRead($candidates[0].FullName)\n'
+              '        try {\n'
+              '            $nativeAbis = @($archive.Entries | ForEach-Object {\n'
+              "                if ($_.FullName -match '^lib/([^/]+)/[^/]+\\.so$') { $Matches[1] }\n"
+              '            } | Sort-Object -Unique)\n'
+              '        } finally {\n'
+              '            $archive.Dispose()\n'
+              '        }\n'
+              '        $expectedAbi = switch ($architectureName) {\n'
+              "            'arm64-v8a' { 'arm64-v8a' }\n"
+              "            'armeabi-v7a' { 'armeabi-v7a' }\n"
+              "            'x86_64' { 'x86_64' }\n"
+              "            'x86' { 'x86' }\n"
+              '        }\n'
+              "        if ($architectureName -eq 'universal') {\n"
+              "            $requiredAbis = @('arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64')\n"
+              '            $missingAbis = @($requiredAbis | Where-Object { $_ -notin $nativeAbis })\n'
+              '            if ($missingAbis.Count -gt 0) {\n'
+              '                throw "The APK in the universal output directory is not a verified universal package; missing native ABIs: $($missingAbis -join \', \'). Found: $($nativeAbis -join \', \')."\n'
+              '            }\n'
+              '        } elseif ($expectedAbi -notin $nativeAbis) {\n'
+              '            throw "APK architecture mismatch for \'$architectureName\'. Expected ABI \'$expectedAbi\'; found: $($nativeAbis -join \', \')."\n'
+              '        }\n'
+              '\n'
+              "        $versionData = Get-Content -LiteralPath (Join-Path $projectRoot 'version.json') -Raw | ConvertFrom-Json\n"
+              '        # Verify the packaged manifest, not the generated Tauri properties.\n'
+              '        $expectedVersionName = "$($versionData.version).$($versionData.build)"\n'
+              "        $versionParts = $versionData.version.Split('.')\n"
+              '        $expectedVersionCode = [int]$versionParts[0] * 100000000 + [int]$versionParts[1] * 1000000 + [int]$versionParts[2] * 10000 + [int]$versionData.build\n'
+              "        $badging = & (Join-Path $sdkRoot 'build-tools/35.0.0/aapt2.exe') dump badging $candidates[0].FullName\n"
+              "        if ($LASTEXITCODE -ne 0) { throw 'Could not inspect APK version metadata.' }\n"
+              "        $packageLine = $badging | Where-Object { $_ -match '^package:' } | Select-Object -First 1\n"
+              '        if ($packageLine -notmatch "versionName=\'$([regex]::Escape($expectedVersionName))\'" -or $packageLine -notmatch "versionCode=\'$expectedVersionCode\'") {\n'
+              '            throw "APK version mismatch. Expected $expectedVersionName ($expectedVersionCode); actual: $packageLine"\n'
+              '        }\n'
+              '        Write-Output "Verified APK version: $expectedVersionName ($expectedVersionCode)"\n'
+              '        $publicVersion = "v$($versionData.version).$($versionData.build)"\n'
+              '        $suffix = switch ($architectureName) {\n'
+              "            'arm64-v8a' { '-arm64-v8a' }\n"
+              "            'armeabi-v7a' { '-armeabi-v7a' }\n"
+              "            'x86_64' { '-x86_64' }\n"
+              "            'x86' { '-x86' }\n"
+              "            'universal' { '' }\n"
+              '        }\n'
+              '        $apkName = if ($fastBuild) { "NodeSend_$($publicVersion)$suffix-debug.apk" } else { "NodeSend_$($publicVersion)$suffix-release.apk" }\n'
+              '        $publishedApk = Join-Path $releaseRoot $apkName\n'
+              '        Copy-Item -LiteralPath $candidates[0].FullName -Destination $publishedApk -Force\n'
+              '        $builtApks[$architectureName] = $publishedApk\n'
+              '        Write-Output "Android APK ($architectureName): $publishedApk"\n'
+              '    }\n'
+              '\n'
+              '    # Update the legacy Android updater entry with the ARM64 build when it is\n'
+              '    # part of this run. Never point it at a universal APK merely because its\n'
+              '    # output directory happens to be named universal.\n'
+              '    if (-not $fastBuild) {\n'
+              "        $versionData = Get-Content -LiteralPath (Join-Path $projectRoot 'version.json') -Raw | ConvertFrom-Json\n"
+              '        $downloadBase = if ($env:NODESEND_UPDATE_DOWNLOAD_BASE_URL -and $env:NODESEND_UPDATE_DOWNLOAD_BASE_URL.Trim()) {\n'
+              "            $env:NODESEND_UPDATE_DOWNLOAD_BASE_URL.Trim().TrimEnd('/')\n"
+              '        } else {\n'
+              '            "https://gitcode.com/picdupe/NodeSend/releases/download/v$($versionData.version)"\n'
+              '        }\n'
+              '        $python = Get-Command python -ErrorAction SilentlyContinue\n'
+              "        if (-not $python) { throw 'Python 3 is required to generate Android update metadata.' }\n"
+              '        foreach ($abi in $architectures) {\n'
+              '            $apkName = Split-Path -Leaf $builtApks[$abi]\n'
+              '            & $python.Source (Join-Path $PSScriptRoot \'android-update-manifest.py\') --channel $Channel --abi $abi --apk $builtApks[$abi] --url "$downloadBase/$apkName" --fallback-url "https://github.com/picdupe/NodeSend/releases/download/v$($versionData.version)/$apkName"\n'
+              '            if ($LASTEXITCODE -ne 0) { throw "Could not merge Android APK metadata for $abi." }\n'
+              '        }\n'
+              '    }\n'
+              '} finally {\n'
+              '    Pop-Location\n'
+              '    foreach ($key in $previous.Keys) {\n'
+              "        [Environment]::SetEnvironmentVariable($key, $previous[$key], 'Process')\n"
+              '    }\n'
+              '}\n'
+              '\n'
+          )
+          (tools / 'android.ps1').write_bytes(source.encode('utf-8-sig'))
+          source = (
+              'param([switch]$Force)\n'
+              "$ErrorActionPreference = 'Stop'\n"
+              '$projectRoot = Split-Path $PSScriptRoot -Parent\n'
+              'function Get-IconHash([string]$Path) {\n'
+              '    $hasher = [Security.Cryptography.SHA256]::Create()\n'
+              '    $stream = [IO.File]::OpenRead($Path)\n'
+              "    try { return [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '') }\n"
+              '    finally { $stream.Dispose(); $hasher.Dispose() }\n'
+              '}\n'
+              '# Avoid touching every Android resource and invalidating Gradle on each build.\n'
+              "$stamp = Join-Path $projectRoot 'src-tauri/icons/.build-fingerprint.json'\n"
+              "$inputs = @('.release-tools/icons.ps1', 'package-lock.json', 'src-tauri/icons/logo.svg', 'src-tauri/icons/mobile-logo.svg')\n"
+              "$fingerprint = ($inputs | ForEach-Object { Get-IconHash (Join-Path $projectRoot $_) }) -join ':'\n"
+              'if (-not $Force -and (Test-Path -LiteralPath $stamp)) {\n'
+              '    try {\n'
+              '        $cached = Get-Content -LiteralPath $stamp -Raw | ConvertFrom-Json\n'
+              '        $valid = $cached.input -eq $fingerprint -and @($cached.outputs).Count -gt 0\n'
+              '        foreach ($output in $cached.outputs) {\n'
+              '            $file = Join-Path $projectRoot $output.path\n'
+              '            if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or (Get-IconHash $file) -ne $output.hash) { $valid = $false; break }\n'
+              '        }\n'
+              "        if ($valid) { Write-Output 'Icons unchanged; reusing generated resources.'; return }\n"
+              "    } catch { Write-Verbose 'Icon cache unavailable; regenerating.' }\n"
+              '}\n'
+              'Push-Location $projectRoot\n'
+              'try {\n'
+              '    & npm.cmd run tauri -- icon src-tauri/icons/logo.svg --output src-tauri/icons\n'
+              "    if ($LASTEXITCODE -ne 0) { throw 'Icon generation failed.' }\n"
+              '    # Generate Android separately with the reduced effective mark; desktop\n'
+              '    # resources above continue to use the full-size logo.\n'
+              "    $mobileOutput = Join-Path $projectRoot 'src-tauri/mobile-icons'\n"
+              '    if (Test-Path $mobileOutput) { Remove-Item $mobileOutput -Recurse -Force }\n'
+              "    New-Item -ItemType Directory -Force -Path (Join-Path $mobileOutput 'android') | Out-Null\n"
+              '    & npm.cmd run tauri -- icon src-tauri/icons/mobile-logo.svg --output $mobileOutput\n'
+              "    if ($LASTEXITCODE -ne 0) { throw 'Mobile icon generation failed.' }\n"
+              '    # Tauri writes Android icons directly into the initialized Android project.\n'
+              '    # Mirror those generated resources back, never overwrite them with old copies.\n'
+              "    $mobileResources = Join-Path $mobileOutput 'android'\n"
+              "    $resources = Join-Path $projectRoot 'src-tauri/gen/android/app/src/main/res'\n"
+              "    $mirror = Join-Path $projectRoot 'src-tauri/icons/android'\n"
+              '    Get-ChildItem -LiteralPath $mobileResources -Recurse -File |\n'
+              "        Where-Object { $_.Name -match '^ic_launcher.*\\.(png|xml)$' } |\n"
+              '        ForEach-Object {\n'
+              '            $relative = $_.FullName.Substring($mobileResources.Length + 1)\n'
+              '            $androidDestination = Join-Path $resources $relative\n'
+              '            New-Item -ItemType Directory -Force -Path (Split-Path $androidDestination -Parent) | Out-Null\n'
+              '            Copy-Item -LiteralPath $_.FullName -Destination $androidDestination -Force\n'
+              '            $destination = Join-Path $mirror $relative\n'
+              '            New-Item -ItemType Directory -Force -Path (Split-Path $destination -Parent) | Out-Null\n'
+              '            Copy-Item -LiteralPath $_.FullName -Destination $destination -Force\n'
+              '            if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)) -ne [Convert]::ToBase64String([IO.File]::ReadAllBytes($destination))) {\n'
+              '                throw "Icon mismatch: $relative"\n'
+              '            }\n'
+              '        }\n'
+              "    $outputRoots = @('src-tauri/icons', 'src-tauri/gen/android/app/src/main/res')\n"
+              '    $outputs = @(foreach ($root in $outputRoots) {\n'
+              '        Get-ChildItem -LiteralPath (Join-Path $projectRoot $root) -Recurse -File |\n'
+              "            Where-Object { $_.Extension -in @('.png', '.ico', '.icns') -or $_.Name -match '^ic_launcher.*\\.xml$' } |\n"
+              '            ForEach-Object { @{ path = $_.FullName.Substring($projectRoot.Length + 1); hash = (Get-IconHash $_.FullName) } }\n'
+              '    })\n'
+              '    @{ input = $fingerprint; outputs = $outputs } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $stamp -Encoding UTF8\n'
+              '} finally { Pop-Location }\n'
+          )
+          (tools / 'icons.ps1').write_bytes(source.encode('utf-8-sig'))
+          source = (
+              '#!/usr/bin/env python3\n'
+              '"""Merge Android APK metadata into the shared per-version update manifest."""\n'
+              '\n'
+              'from __future__ import annotations\n'
+              '\n'
+              'import argparse\n'
+              'import hashlib\n'
+              'import json\n'
+              'import re\n'
+              'from pathlib import Path\n'
+              '\n'
+              'ROOT = Path(__file__).resolve().parent.parent\n'
+              '\n'
+              '\n'
+              'def main() -> None:\n'
+              '    parser = argparse.ArgumentParser(description=__doc__)\n'
+              '    parser.add_argument("--channel", choices=("stable", "test"), required=True)\n'
+              '    parser.add_argument("--apk", type=Path, required=True, help="Path to the signed APK produced by this build")\n'
+              '    parser.add_argument("--abi", choices=("arm64-v8a", "armeabi-v7a", "x86", "x86_64", "universal"), default="arm64-v8a")\n'
+              '    parser.add_argument("--url", required=True, help="Public HTTPS URL where this APK will be published")\n'
+              '    parser.add_argument("--fallback-url", action="append", default=[], help="Fallback HTTPS URL; may be repeated")\n'
+              '    args = parser.parse_args()\n'
+              '\n'
+              '    if not args.url.startswith("https://"):\n'
+              '        raise SystemExit("APK URL must use HTTPS.")\n'
+              '    if any(not url.startswith("https://") for url in args.fallback_url):\n'
+              '        raise SystemExit("All APK fallback URLs must use HTTPS.")\n'
+              '    apk = args.apk.resolve()\n'
+              '    if not apk.is_file() or apk.suffix.lower() != ".apk":\n'
+              '        raise SystemExit("--apk must point to an existing .apk file.")\n'
+              '\n'
+              '    version_data = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))\n'
+              '    version = version_data["version"]\n'
+              '    build = int(version_data["build"])\n'
+              '    major, minor, patch = (int(part) for part in version.split("."))\n'
+              '    version_code = major * 100_000_000 + minor * 1_000_000 + patch * 10_000 + build\n'
+              '    digest = hashlib.sha256()\n'
+              '    with apk.open("rb") as stream:\n'
+              '        for chunk in iter(lambda: stream.read(1024 * 1024), b""):\n'
+              '            digest.update(chunk)\n'
+              '\n'
+              '    internal_version = f"{version}-build.{build}"\n'
+              '    tuning_source = (ROOT / "src-tauri" / "src" / "tuning.rs").read_text(encoding="utf-8")\n'
+              '    protocol_match = re.search(\n'
+              '        r"(?m)^\\s*pub\\(crate\\)\\s+const\\s+PROTOCOL_VERSION:\\s*u16\\s*=\\s*(\\d+);",\n'
+              '        tuning_source,\n'
+              '    )\n'
+              '    if not protocol_match:\n'
+              '        raise SystemExit("Cannot read PROTOCOL_VERSION from src-tauri/src/tuning.rs.")\n'
+              '    protocol_version = int(protocol_match.group(1))\n'
+              '    manifest_path = ROOT / "updates" / args.channel / "latest.json"\n'
+              '    if manifest_path.exists():\n'
+              '        try:\n'
+              '            existing = json.loads(manifest_path.read_text(encoding="utf-8-sig"))\n'
+              '        except (OSError, json.JSONDecodeError) as exc:\n'
+              '            raise SystemExit(f"Cannot merge existing updater manifest {manifest_path}: {exc}. Fix the JSON before building.")\n'
+              '        if not isinstance(existing, dict):\n'
+              '            raise SystemExit(f"Cannot merge existing updater manifest {manifest_path}: root must be an object.")\n'
+              '        if existing.get("version") == internal_version:\n'
+              '            manifest = existing\n'
+              '            platforms = manifest.get("platforms", {})\n'
+              '            if not isinstance(platforms, dict):\n'
+              '                raise SystemExit(f"Cannot merge existing updater manifest {manifest_path}: \'platforms\' must be an object.")\n'
+              '            print(f"Merging updater manifest for existing version/build: {internal_version}")\n'
+              '        else:\n'
+              '            manifest = {"version": internal_version, "notes": "", "platforms": {}}\n'
+              '    else:\n'
+              '        manifest_path.parent.mkdir(parents=True, exist_ok=True)\n'
+              '        manifest = {"version": internal_version, "notes": "", "platforms": {}}\n'
+              '\n'
+              '    manifest.setdefault("version", internal_version)\n'
+              '    manifest["protocol_version"] = protocol_version\n'
+              '    manifest.setdefault("notes", "")\n'
+              '    manifest.setdefault("platforms", {})\n'
+              '    artifact = {\n'
+              '        "url": args.url,\n'
+              '        "fallbackUrls": args.fallback_url,\n'
+              '        "sha256": digest.hexdigest(),\n'
+              '    }\n'
+              '    android = manifest.setdefault("android", {})\n'
+              '    android.update(version=f"{version}.{build}", versionCode=version_code)\n'
+              '    android.setdefault("packages", {})[args.abi] = artifact\n'
+              '    if args.abi == "arm64-v8a":\n'
+              '        android.update(artifact)\n'
+              '    manifest["release_page_url"] = "https://gitcode.com/picdupe/NodeSend/releases"\n'
+              '    manifest_path.parent.mkdir(parents=True, exist_ok=True)\n'
+              '    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")\n'
+              '    print(f"Updated {manifest_path.relative_to(ROOT)}")\n'
+              '    print(f"Android version: {version}.{build}; versionCode: {version_code}")\n'
+              '    print(f"APK SHA-256: {digest.hexdigest()}")\n'
+              '    print("Commit and publish this manifest after the APK is publicly available.")\n'
+              '\n'
+              '\n'
+              'if __name__ == "__main__":\n'
+              '    main()\n'
+          )
+          (tools / 'android-update-manifest.py').write_bytes(source.encode('utf-8'))
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install Android Rust target and NDK bridge
         shell: pwsh
         run: |
-          rustup target add aarch64-linux-android
+          rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
           cargo install cargo-ndk --locked
+
+      - name: Install additional Windows Rust targets
+        run: rustup target add i686-pc-windows-msvc aarch64-pc-windows-msvc
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
@@ -62,6 +1085,1253 @@ jobs:
 
       - name: Install JavaScript dependencies
         run: npm ci
+
+      - name: Configure release signing keys
+        shell: pwsh
+        env:
+          BUILD_PLATFORM: ${{ matrix.platform }}
+          TAURI_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.NODESEND_ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.NODESEND_ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.NODESEND_ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.NODESEND_ANDROID_KEY_PASSWORD }}
+        run: |
+          if ($env:BUILD_PLATFORM -eq 'windows' -and -not $env:TAURI_SIGNING_KEY) { throw 'Configure TAURI_SIGNING_PRIVATE_KEY in repository secrets.' }
+          if ($env:BUILD_PLATFORM -eq 'android' -and -not $env:ANDROID_KEYSTORE_BASE64) { throw 'Configure NODESEND_ANDROID_KEYSTORE_BASE64 in repository secrets.' }
+          New-Item -ItemType Directory -Force signing | Out-Null
+          $updaterKeyPath = Join-Path (Get-Location) 'signing/nodesend-updater.key'
+          [IO.File]::WriteAllText($updaterKeyPath, $env:TAURI_SIGNING_KEY, [Text.UTF8Encoding]::new($false))
+          "TAURI_SIGNING_PRIVATE_KEY=$updaterKeyPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$env:TAURI_SIGNING_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $keystorePath = Join-Path (Get-Location) 'signing/nodesend-upload.keystore'
+          [IO.File]::WriteAllBytes($keystorePath, [Convert]::FromBase64String($env:ANDROID_KEYSTORE_BASE64))
+          "NODESEND_KEYSTORE=$keystorePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NODESEND_KEY_ALIAS=$env:ANDROID_KEY_ALIAS" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NODESEND_STORE_PASSWORD=$env:ANDROID_STORE_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NODESEND_KEY_PASSWORD=$env:ANDROID_KEY_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build release packages
+        shell: pwsh
+        env:
+          BUILD_PLATFORM: ${{ matrix.platform }}
+        run: |
+          if ($env:BUILD_PLATFORM -eq 'windows') {
+            & ./.release-tools/windows.ps1
+            foreach ($architecture in @('x86', 'arm64')) {
+              pwsh -NoProfile -File ./.release-tools/windows.ps1 -Architecture $architecture -Bundle nsis
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            }
+            $packages = Get-ChildItem src-tauri/target -Recurse -File |
+              Where-Object { $_.Directory.Name -in @('nsis', 'msi') -and $_.Directory.Parent.Name -eq 'bundle' -and $_.Name -like 'NodeSend_*' }
+          } else {
+            pwsh -NoProfile -File ./.release-tools/android.ps1 -Channel stable
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $packages = Get-ChildItem dist/Android -Filter '*.apk' -File
+          }
+          if (-not $packages) { throw 'No release packages produced.' }
+          New-Item -ItemType Directory release-output | Out-Null
+          $packages | Copy-Item -Destination release-output
+          Copy-Item version.json,updates/stable/latest.json release-output
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: release-output/*
+          if-no-files-found: error
+
+  linux:
+    if: ${{ (github.event_name == 'push' && !github.event.deleted) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Prepare embedded build tools
+        shell: python
+        run: |
+          from pathlib import Path
+          tools = Path(".release-tools")
+          tools.mkdir()
+          source = (
+              '#!/usr/bin/env python3\n'
+              '"""Synchronize NodeSend version metadata or manually increment its build number."""\n'
+              '\n'
+              'from __future__ import annotations\n'
+              '\n'
+              'import argparse\n'
+              'import json\n'
+              'import re\n'
+              'from pathlib import Path\n'
+              '\n'
+              '\n'
+              'ROOT = Path(__file__).resolve().parent.parent\n'
+              'VERSION_FILE = ROOT / "version.json"\n'
+              '\n'
+              '\n'
+              'def read_version() -> tuple[str, int, str, int]:\n'
+              '    data = json.loads(VERSION_FILE.read_text(encoding="utf-8"))\n'
+              '    version = data.get("version")\n'
+              '    build = data.get("build")\n'
+              '    if not isinstance(version, str) or not re.fullmatch(r"\\d+\\.\\d+\\.\\d+", version):\n'
+              '        raise SystemExit(\'version.json: "version" must use MAJOR.MINOR.PATCH, e.g. "3.4.8".\')\n'
+              '    if isinstance(build, bool) or not isinstance(build, int) or not 1 <= build <= 999:\n'
+              '        raise SystemExit(\'version.json: "build" must be an integer from 1 to 999.\')\n'
+              '    major, minor, patch = (int(part) for part in version.split("."))\n'
+              '    if major > 20 or minor > 99 or patch > 99:\n'
+              '        raise SystemExit("Version must fit the Android versionCode scheme (major <= 20, minor/patch <= 99).")\n'
+              '    semver = f"{version}-build.{build}"\n'
+              '    android_code = major * 100_000_000 + minor * 1_000_000 + patch * 10_000 + build\n'
+              '    return version, build, semver, android_code\n'
+              '\n'
+              '\n'
+              'def replace_one(path: Path, pattern: str, replacement: str, description: str) -> None:\n'
+              '    content = path.read_text(encoding="utf-8")\n'
+              '    updated, count = re.subn(pattern, replacement, content, count=1, flags=re.MULTILINE)\n'
+              '    if count != 1:\n'
+              '        raise SystemExit(f"Could not update {description} in {path.relative_to(ROOT)} (matches: {count}).")\n'
+              '    if updated != content:\n'
+              '        path.write_text(updated, encoding="utf-8", newline="")\n'
+              '\n'
+              '\n'
+              'def sync() -> None:\n'
+              '    version, build, semver, android_code = read_version()\n'
+              "    # Android's user-visible version must match the Windows release label and\n"
+              '    # must not expose the internal SemVer build prerelease suffix.\n'
+              '    label = f"{version}.{build}"\n'
+              '\n'
+              '    replace_one(ROOT / "package.json", r\'("version"\\s*:\\s*")[^"]+("\\s*,)\', rf\'\\g<1>{semver}\\2\', "package.json version")\n'
+              '    replace_one(ROOT / "package-lock.json", r\'("name": "nodesend",\\s*"version": ")[^"]+\', rf\'\\g<1>{semver}\', "package-lock root version")\n'
+              '    replace_one(ROOT / "package-lock.json", r\'("": \\{\\s*"name": "nodesend",\\s*"version": ")[^"]+\', rf\'\\g<1>{semver}\', "package-lock package version")\n'
+              '    replace_one(ROOT / "src-tauri/tauri.conf.json", r\'("version"\\s*:\\s*")[^"]+("\\s*,)\', rf\'\\g<1>{semver}\\2\', "Tauri version")\n'
+              '    replace_one(\n'
+              '        ROOT / "src-tauri/tauri.conf.json",\n'
+              '        r\'("wix"\\s*:\\s*\\{\\s*"version"\\s*:\\s*")[^"]+(")\',\n'
+              "        rf'\\g<1>{version}.{build}\\2',\n"
+              '        "MSI version",\n'
+              '    )\n'
+              '    replace_one(ROOT / "src-tauri/installer/nsis-hooks.nsh", r\'(?m)^!define NODESEND_PUBLIC_VERSION "[^"]+"$\', f\'!define NODESEND_PUBLIC_VERSION "{label}"\', "NSIS display version")\n'
+              '    replace_one(ROOT / "src-tauri/Cargo.toml", r\'(?m)^(version\\s*=\\s*")[^"]+(")\', rf\'\\g<1>{semver}\\2\', "Cargo package version")\n'
+              '    replace_one(ROOT / "src-tauri/Cargo.lock", r\'(?m)(^name = "nodesend"\\s+version = ")[^"]+(\\")\', rf\'\\g<1>{semver}\\2\', "Cargo lock package version")\n'
+              '    # Gradle reads version.json. A clean checkout has no Tauri-generated properties.\n'
+              '    android_properties = ROOT / "src-tauri/gen/android/app/tauri.properties"\n'
+              '    if android_properties.is_file():\n'
+              '        replace_one(android_properties, r\'(?m)^tauri\\.android\\.versionName=.*$\', f"tauri.android.versionName={label}", "Android version name")\n'
+              '        replace_one(android_properties, r\'(?m)^tauri\\.android\\.versionCode=.*$\', f"tauri.android.versionCode={android_code}", "Android version code")\n'
+              '    print(f"NodeSend version synchronized: {label} (internal: {semver}; Android versionCode: {android_code})")\n'
+              '\n'
+              '\n'
+              'def increment() -> None:\n'
+              '    data = json.loads(VERSION_FILE.read_text(encoding="utf-8"))\n'
+              '    _, build, _, _ = read_version()\n'
+              '    if build >= 999:\n'
+              '        raise SystemExit("Build number reached 999. Set a new product version and reset build to 1 in version.json.")\n'
+              '    data["build"] = build + 1\n'
+              '    VERSION_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8", newline="")\n'
+              '    sync()\n'
+              '\n'
+              '\n'
+              'def main() -> None:\n'
+              '    parser = argparse.ArgumentParser(description=__doc__)\n'
+              '    parser.add_argument("action", choices=("sync", "increment"), help="sync metadata or manually increment the build number")\n'
+              '    args = parser.parse_args()\n'
+              '    if args.action == "sync":\n'
+              '        sync()\n'
+              '    else:\n'
+              '        increment()\n'
+              '\n'
+              '\n'
+              'if __name__ == "__main__":\n'
+              '    main()\n'
+          )
+          (tools / 'version.py').write_bytes(source.encode('utf-8'))
+          source = (
+              '#!/usr/bin/env bash\n'
+              'set -euo pipefail\n'
+              '\n'
+              '# Build NodeSend and its AppImage on a Linux builder.\n'
+              '# Usage: ./.release-tools/linux.sh [debug] [stable|test]\n'
+              'ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"\n'
+              'cd "$ROOT"\n'
+              '\n'
+              'PROFILE_ARG="release"\n'
+              'CHANNEL="stable"\n'
+              'for arg in "$@"; do\n'
+              '  case "$arg" in\n'
+              '    debug) PROFILE_ARG="debug" ;;\n'
+              '    stable|test) CHANNEL="$arg" ;;\n'
+              '    *) echo "Unknown argument: $arg. Usage: ./.release-tools/linux.sh [debug] [stable|test]" >&2; exit 2 ;;\n'
+              '  esac\n'
+              'done\n'
+              'echo "Update channel: $CHANNEL"\n'
+              '\n'
+              'PYTHON="$(command -v python3 || true)"\n'
+              'if [[ -z "$PYTHON" ]]; then\n'
+              '  echo "Python 3 is required to synchronize the release version." >&2\n'
+              '  exit 127\n'
+              'fi\n'
+              '"$PYTHON" .release-tools/version.py sync\n'
+              '\n'
+              'if ! command -v cargo >/dev/null 2>&1; then\n'
+              '  echo "Rust/Cargo is required to build NodeSend. Install it with:" >&2\n'
+              '  echo "  curl --proto \'=https\' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2\n'
+              '  echo "Then restart the shell or run: source \\"\\$HOME/.cargo/env\\"" >&2\n'
+              '  exit 127\n'
+              'fi\n'
+              '\n'
+              'if [[ "$PROFILE_ARG" != "debug" ]]; then\n'
+              '  : "${TAURI_SIGNING_PRIVATE_KEY:?Set TAURI_SIGNING_PRIVATE_KEY to the updater signing key (keep it outside the repository) before a release build.}"\n'
+              '  NODESEND_UPDATER_PUBLIC_KEY="$(python3 -c \'import json; print(json.load(open("src-tauri/tauri.conf.json", encoding="utf-8"))["plugins"]["updater"]["pubkey"])\')"\n'
+              '  export NODESEND_UPDATER_PUBLIC_KEY\n'
+              '  : "${NODESEND_UPDATER_PUBLIC_KEY:?The updater public key is missing from src-tauri/tauri.conf.json. Configure the updater signing public key.}"\n'
+              'fi\n'
+              '\n'
+              'npm run build\n'
+              '# Build the shared executable once.\n'
+              'if [[ "$PROFILE_ARG" == "debug" ]]; then\n'
+              '  PROFILE=debug\n'
+              '  npm exec -- tauri build --bundles appimage --debug --config src-tauri/tauri.linux.fast.json\n'
+              'else\n'
+              '  PROFILE=release\n'
+              '  npm exec -- tauri build --bundles appimage,deb,rpm\n'
+              'fi\n'
+              '\n'
+              '# Tauri v2 signs the runnable AppImage. Add it to the shared updater manifest.\n'
+              'if [[ "$PROFILE" == "release" ]]; then\n'
+              '  VERSION="$(python3 -c \'import json; d=json.load(open("version.json", encoding="utf-8")); print(d["version"])\')"\n'
+              '  BUILD="$(python3 -c \'import json; d=json.load(open("version.json", encoding="utf-8")); print(d["build"])\')"\n'
+              '  INTERNAL_VERSION="${VERSION}-build.${BUILD}"\n'
+              '  PUBLIC_VERSION="v${VERSION}.${BUILD}"\n'
+              '  APPIMAGE_DIR="src-tauri/target/release/bundle/appimage"\n'
+              '  mapfile -t UPDATER_IMAGES < <(find "$APPIMAGE_DIR" -maxdepth 1 -type f -name \'*.AppImage\' -print | sort)\n'
+              '  if [[ ${#UPDATER_IMAGES[@]} -gt 0 ]]; then\n'
+              '    if [[ ${#UPDATER_IMAGES[@]} -ne 1 ]]; then\n'
+              '      echo "Expected one signed AppImage, found ${#UPDATER_IMAGES[@]}." >&2\n'
+              '      exit 1\n'
+              '    fi\n'
+              '    UPDATER_IMAGE="${UPDATER_IMAGES[0]}"\n'
+              '    UPDATER_SIGNATURE="${UPDATER_IMAGE}.sig"\n'
+              '    if [[ ! -s "$UPDATER_SIGNATURE" ]]; then\n'
+              '      echo "Cannot generate updater manifest: signature is missing or empty: $UPDATER_SIGNATURE" >&2\n'
+              '      exit 1\n'
+              '    fi\n'
+              '    IMAGE_NAME="NodeSend_${PUBLIC_VERSION}_x86_64.AppImage"\n'
+              '    if [[ "$UPDATER_IMAGE" != "$APPIMAGE_DIR/$IMAGE_NAME" ]]; then\n'
+              '      mv -f -- "$UPDATER_IMAGE" "$APPIMAGE_DIR/$IMAGE_NAME"\n'
+              '      mv -f -- "$UPDATER_SIGNATURE" "$APPIMAGE_DIR/$IMAGE_NAME.sig"\n'
+              '    fi\n'
+              '    DOWNLOAD_BASE="${NODESEND_UPDATE_DOWNLOAD_BASE_URL:-https://gitcode.com/picdupe/NodeSend/releases/download/v${VERSION}}"\n'
+              '    DOWNLOAD_BASE="${DOWNLOAD_BASE%/}"\n'
+              '    export NODESEND_MANIFEST_VERSION="$INTERNAL_VERSION"\n'
+              '    export NODESEND_MANIFEST_PUBLIC_VERSION="$PUBLIC_VERSION"\n'
+              '    export NODESEND_MANIFEST_PLATFORM="linux-x86_64"\n'
+              '    export NODESEND_MANIFEST_SIGNATURE="$(cat "$APPIMAGE_DIR/$IMAGE_NAME.sig")"\n'
+              '    export NODESEND_MANIFEST_URL="${DOWNLOAD_BASE}/${IMAGE_NAME}"\n'
+              '    export NODESEND_MANIFEST_FALLBACK_URL="${NODESEND_GITHUB_UPDATE_DOWNLOAD_BASE_URL:-https://github.com/picdupe/NodeSend/releases/download/v${VERSION}}/${IMAGE_NAME}"\n'
+              '    export NODESEND_MANIFEST_PATH="$ROOT/updates/$CHANNEL/latest.json"\n'
+              "    python3 - <<'PY'\n"
+              'import json\n'
+              'import os\n'
+              'import re\n'
+              'from pathlib import Path\n'
+              '\n'
+              'path = Path(os.environ["NODESEND_MANIFEST_PATH"])\n'
+              'path.parent.mkdir(parents=True, exist_ok=True)\n'
+              'version = os.environ["NODESEND_MANIFEST_VERSION"]\n'
+              'platform = os.environ["NODESEND_MANIFEST_PLATFORM"]\n'
+              'tuning_source = (Path.cwd() / "src-tauri" / "src" / "tuning.rs").read_text(encoding="utf-8")\n'
+              'protocol_match = re.search(\n'
+              '    r"(?m)^\\s*pub\\(crate\\)\\s+const\\s+PROTOCOL_VERSION:\\s*u16\\s*=\\s*(\\d+);",\n'
+              '    tuning_source,\n'
+              ')\n'
+              'if not protocol_match:\n'
+              '    raise SystemExit("Cannot read PROTOCOL_VERSION from src-tauri/src/tuning.rs.")\n'
+              'protocol_version = int(protocol_match.group(1))\n'
+              '\n'
+              'manifest = {"version": version, "protocol_version": protocol_version, "platforms": {}}\n'
+              'if path.exists():\n'
+              '    try:\n'
+              '        existing = json.loads(path.read_text(encoding="utf-8-sig"))\n'
+              '    except (OSError, json.JSONDecodeError) as exc:\n'
+              '        raise SystemExit(f"Cannot merge existing updater manifest {path}: {exc}. Fix or remove the invalid JSON before building.")\n'
+              '    if existing.get("version") == version:\n'
+              '        platforms = existing.get("platforms", {})\n'
+              '        if not isinstance(platforms, dict):\n'
+              '            raise SystemExit(f"Cannot merge existing updater manifest {path}: \'platforms\' must be an object.")\n'
+              '        manifest["platforms"].update(platforms)\n'
+              '        if "android" in existing:\n'
+              '            manifest["android"] = existing["android"]\n'
+              '        if "notes" in existing:\n'
+              '            manifest["notes"] = existing["notes"]\n'
+              '        if "release_page_url" in existing:\n'
+              '            manifest["release_page_url"] = existing["release_page_url"]\n'
+              '        print(f"Merging updater manifest for existing version/build: {version}")\n'
+              '\n'
+              'manifest["platforms"][platform] = {\n'
+              '    "signature": os.environ["NODESEND_MANIFEST_SIGNATURE"],\n'
+              '    "url": os.environ["NODESEND_MANIFEST_URL"],\n'
+              '    "fallback_urls": [os.environ["NODESEND_MANIFEST_FALLBACK_URL"]],\n'
+              '}\n'
+              'manifest["release_page_url"] = "https://gitcode.com/picdupe/NodeSend/releases"\n'
+              'path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")\n'
+              'print(f"Updater manifest generated: {path}")\n'
+              'print(f"Linux updater download URL: {os.environ[\'NODESEND_MANIFEST_URL\']}")\n'
+              'PY\n'
+              '  else\n'
+              '    echo "No AppImage was produced in $APPIMAGE_DIR." >&2\n'
+              '    exit 1\n'
+              '  fi\n'
+              'fi\n'
+              '\n'
+              'mkdir -p dist/linux\n'
+              'cp "src-tauri/target/$PROFILE/nodesend" dist/linux/\n'
+              'cp "src-tauri/target/$PROFILE/bundle/appimage/"*.AppImage dist/linux/ 2>/dev/null || true\n'
+              'echo "Linux artifacts written to dist/linux"\n'
+          )
+          (tools / 'linux.sh').write_bytes(source.encode('utf-8'))
+          source = (
+              '#!/usr/bin/env bash\n'
+              'set -euo pipefail\n'
+              '\n'
+              'deb=$(realpath "$1")\n'
+              'output=$(realpath "$2")\n'
+              'version=$3\n'
+              'build=$4\n'
+              'work=$(mktemp -d)\n'
+              'trap \'rm -rf -- "$work"\' EXIT\n'
+              '\n'
+              'cat > "$work/PKGBUILD" <<EOF\n'
+              'pkgname=nodesend\n'
+              'pkgver=$version\n'
+              'pkgrel=$build\n'
+              "pkgdesc='Cross-platform file transfer and sharing'\n"
+              "arch=('x86_64')\n"
+              "url='https://github.com/picdupe/NodeSend'\n"
+              "license=('Apache-2.0')\n"
+              "depends=('gtk3' 'webkit2gtk-4.1' 'libayatana-appindicator' 'openssl')\n"
+              "options=('!strip')\n"
+              'package() {\n'
+              '    bsdtar -xf "\\$startdir/data.tar.gz" -C "\\$pkgdir"\n'
+              '    install -Dm644 "\\$startdir/LICENSE" "\\$pkgdir/usr/share/licenses/nodesend/LICENSE"\n'
+              '}\n'
+              'EOF\n'
+              '# Normalize the Debian payload so makepkg can unpack it regardless of compression.\n'
+              'dpkg-deb -x "$deb" "$work/payload"\n'
+              'tar -C "$work/payload" -czf "$work/data.tar.gz" .\n'
+              'cp LICENSE "$work/LICENSE"\n'
+              'docker run --rm -v "$work:/package" archlinux:base-devel bash -euc \'\n'
+              '  useradd -m builder\n'
+              '  cp /package/{PKGBUILD,data.tar.gz,LICENSE} /home/builder/\n'
+              '  chown builder:builder /home/builder/{PKGBUILD,data.tar.gz,LICENSE}\n'
+              '  cd /home/builder\n'
+              '  runuser -u builder -- makepkg --nodeps --noconfirm\n'
+              '  pacman -Qip ./*.pkg.tar.zst\n'
+              '  cp -- ./*.pkg.tar.zst /package/\n'
+              "'\n"
+              'cp -- "$work"/*.pkg.tar.zst "$output/"\n'
+              '\n'
+              'id=com.picdupe.nodesend\n'
+              'runtime=51\n'
+              'flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo\n'
+              'flatpak install --user --noninteractive flathub "org.gnome.Platform//$runtime" "org.gnome.Sdk//$runtime"\n'
+              'flatpak build-init "$work/flatpak" "$id" org.gnome.Sdk org.gnome.Platform "$runtime"\n'
+              'app="$work/flatpak/files"\n'
+              'cp -a "$work/payload/usr/." "$app/"\n'
+              'desktop=$(find "$app/share/applications" -maxdepth 1 -name \'*.desktop\' -print -quit)\n'
+              'sed -i "s/^Icon=.*/Icon=$id/" "$desktop"\n'
+              'if [[ "$desktop" != "$app/share/applications/$id.desktop" ]]; then\n'
+              '  mv "$desktop" "$app/share/applications/$id.desktop"\n'
+              'fi\n'
+              "while IFS= read -r -d '' icon; do\n"
+              '  mv "$icon" "$(dirname "$icon")/$id.png"\n'
+              'done < <(find "$app/share/icons" -type f -iname \'nodesend.png\' ! -name "$id.png" -print0)\n'
+              'flatpak build-finish --command=nodesend --share=network --share=ipc \\\n'
+              '  --socket=wayland --socket=fallback-x11 --device=dri --filesystem=home "$work/flatpak"\n'
+              'flatpak build-export "$work/repo" "$work/flatpak" stable\n'
+              'flatpak --user remote-add --no-gpg-verify nodesend-ci "$work/repo"\n'
+              'flatpak install --user --noninteractive nodesend-ci "$id"\n'
+              'flatpak run --command=sh "$id" -ec \'ldd /app/bin/nodesend | tee /tmp/nodesend-ldd; ! grep -q "not found" /tmp/nodesend-ldd\'\n'
+              'flatpak build-bundle --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \\\n'
+              '  "$work/repo" "$output/NodeSend_${version}.${build}_x86_64.flatpak" "$id" stable\n'
+          )
+          (tools / 'package-linux-extras.sh').write_bytes(source.encode('utf-8'))
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            build-essential \
+            flatpak \
+            curl \
+            file \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            patchelf \
+            rpm \
+            pkg-config
+
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Configure signing and repository credentials
+        shell: bash
+        env:
+          UPDATER_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          GITHUB_RELEASE_TOKEN: ${{ secrets.NODESEND_RELEASE_TOKEN }}
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+          GH_TOKEN: ${{ secrets.NODESEND_RELEASE_TOKEN }}
+        run: |
+          test -n "$UPDATER_PRIVATE_KEY" || { echo 'Configure TAURI_SIGNING_PRIVATE_KEY.' >&2; exit 1; }
+          test -n "$GITHUB_RELEASE_TOKEN" || { echo 'Configure NODESEND_RELEASE_TOKEN.' >&2; exit 1; }
+          test -n "$GITCODE_TOKEN" || { echo 'Configure GITCODE_TOKEN.' >&2; exit 1; }
+          key_file="$RUNNER_TEMP/nodesend-updater.key"
+          printf '%s' "$UPDATER_PRIVATE_KEY" > "$key_file"
+          echo "TAURI_SIGNING_PRIVATE_KEY=$key_file" >> "$GITHUB_ENV"
+          git config --local --unset-all http.https://github.com/.extraheader || true
+          git config --global credential.helper store
+          printf 'protocol=https\nhost=github.com\nusername=x-access-token\npassword=%s\n\n' "$GITHUB_RELEASE_TOKEN" | git credential approve
+          printf 'protocol=https\nhost=gitcode.com\nusername=nodesend-ci\npassword=%s\n\n' "$GITCODE_TOKEN" | git credential approve
+          git remote add gitcode https://gitcode.com/picdupe/NodeSend.git
+
+      - name: Build the signed Linux release
+        env:
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          GH_TOKEN: ${{ secrets.NODESEND_RELEASE_TOKEN }}
+        run: |
+          tag=$(python3 -c 'import json; print("v" + json.load(open("version.json"))["version"])')
+          installer=$(python3 -c 'import json; d=json.load(open("version.json")); print("NodeSend_{}.{}_x64-setup.exe".format(d["version"], d["build"]))')
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx "$installer"
+          fi
+          bash .release-tools/linux.sh stable
+
+      - name: Stage Linux packages
+        id: metadata
+        shell: bash
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["version"])')
+          build=$(python3 -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["build"])')
+          tag="v$version"
+          appimage="src-tauri/target/release/bundle/appimage/NodeSend_v${version}.${build}_x86_64.AppImage"
+          test -s "$appimage"
+          test -s "$appimage.sig"
+          bundle="src-tauri/target/release/bundle"
+          shopt -s nullglob
+          debs=("$bundle"/deb/*.deb)
+          rpms=("$bundle"/rpm/*.rpm)
+          if (( ${#debs[@]} != 1 || ${#rpms[@]} != 1 )); then
+            echo 'Expected one Debian package and one RPM package.' >&2
+            exit 1
+          fi
+          dpkg-deb --info "${debs[0]}"
+          rpm -qp "${rpms[0]}"
+          mkdir -p dist/linux-release
+          cp -- "$appimage" "$appimage.sig" dist/linux-release/
+          cp -- "${debs[0]}" "dist/linux-release/NodeSend_${version}.${build}_amd64.deb"
+          cp -- "${rpms[0]}" "dist/linux-release/NodeSend_${version}.${build}_x86_64.rpm"
+          bash .release-tools/package-linux-extras.sh "${debs[0]}" dist/linux-release "$version" "$build"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            cp version.json updates/stable/latest.json dist/linux-release/
+          fi
+
+      - name: Upload Linux build artifacts
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            dist/linux-release/*
+          if-no-files-found: error
+
+      - name: Upload Linux packages to GitHub
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.NODESEND_RELEASE_TOKEN }}
+          RELEASE_TAG: ${{ steps.metadata.outputs.tag }}
+        run: gh release upload "$RELEASE_TAG" dist/linux-release/* --clobber
+
+      - name: Upload Linux packages to GitCode
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+          RELEASE_TAG: ${{ steps.metadata.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+
+          base = "https://api.gitcode.com/api/v5/repos/picdupe/NodeSend"
+          token = os.environ["GITCODE_TOKEN"]
+          tag = os.environ["RELEASE_TAG"]
+
+          def request_json(url, method="GET", data=None, headers=None):
+              request = Request(url, data=data, method=method, headers=headers or {})
+              with urlopen(request, timeout=120) as response:
+                  payload = response.read()
+              if not payload:
+                  return None
+              try:
+                  return json.loads(payload)
+              except json.JSONDecodeError:
+                  return payload
+
+          uploaded = []
+          for path in sorted(Path("dist/linux-release").iterdir()):
+              release = request_json(f"{base}/releases/{tag}?{urlencode({'access_token': token})}")
+              for asset in release.get("assets", []):
+                  if asset.get("name") == path.name:
+                      request_json(
+                          f"{base}/releases/{tag}/attach_files/{asset['id']}?{urlencode({'access_token': token})}",
+                          method="DELETE",
+                      )
+              query = urlencode({"access_token": token, "file_name": path.name})
+              info = request_json(f"{base}/releases/{tag}/upload_url?{query}")
+              headers = dict(info.get("headers") or {})
+              headers.setdefault("Content-Type", "application/octet-stream")
+              request_json(info["url"], method="PUT", data=path.read_bytes(), headers=headers)
+              uploaded.append((path.name, path.stat().st_size))
+
+          release = request_json(f"{base}/releases/{tag}?{urlencode({'access_token': token})}")
+          for name, size in uploaded:
+              matches = [asset for asset in release.get("assets", []) if asset.get("name") == name]
+              if len(matches) != 1 or int(matches[0].get("size", -1)) != size:
+                  raise SystemExit(f"GitCode upload verification failed for {name}")
+          PY
+
+      - name: Publish Linux updater metadata
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add updates/stable/latest.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): add Linux updater metadata [skip ci]"
+          fi
+          git push origin HEAD:main
+          git push gitcode HEAD:main
+
+  publish:
+    if: github.event_name == 'push'
+    needs: [desktop-mobile, linux]
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Prepare embedded build tools
+        shell: python
+        run: |
+          from pathlib import Path
+          tools = Path(".release-tools")
+          tools.mkdir()
+          source = (
+              '#!/usr/bin/env python3\n'
+              '"""Synchronize NodeSend version metadata or manually increment its build number."""\n'
+              '\n'
+              'from __future__ import annotations\n'
+              '\n'
+              'import argparse\n'
+              'import json\n'
+              'import re\n'
+              'from pathlib import Path\n'
+              '\n'
+              '\n'
+              'ROOT = Path(__file__).resolve().parent.parent\n'
+              'VERSION_FILE = ROOT / "version.json"\n'
+              '\n'
+              '\n'
+              'def read_version() -> tuple[str, int, str, int]:\n'
+              '    data = json.loads(VERSION_FILE.read_text(encoding="utf-8"))\n'
+              '    version = data.get("version")\n'
+              '    build = data.get("build")\n'
+              '    if not isinstance(version, str) or not re.fullmatch(r"\\d+\\.\\d+\\.\\d+", version):\n'
+              '        raise SystemExit(\'version.json: "version" must use MAJOR.MINOR.PATCH, e.g. "3.4.8".\')\n'
+              '    if isinstance(build, bool) or not isinstance(build, int) or not 1 <= build <= 999:\n'
+              '        raise SystemExit(\'version.json: "build" must be an integer from 1 to 999.\')\n'
+              '    major, minor, patch = (int(part) for part in version.split("."))\n'
+              '    if major > 20 or minor > 99 or patch > 99:\n'
+              '        raise SystemExit("Version must fit the Android versionCode scheme (major <= 20, minor/patch <= 99).")\n'
+              '    semver = f"{version}-build.{build}"\n'
+              '    android_code = major * 100_000_000 + minor * 1_000_000 + patch * 10_000 + build\n'
+              '    return version, build, semver, android_code\n'
+              '\n'
+              '\n'
+              'def replace_one(path: Path, pattern: str, replacement: str, description: str) -> None:\n'
+              '    content = path.read_text(encoding="utf-8")\n'
+              '    updated, count = re.subn(pattern, replacement, content, count=1, flags=re.MULTILINE)\n'
+              '    if count != 1:\n'
+              '        raise SystemExit(f"Could not update {description} in {path.relative_to(ROOT)} (matches: {count}).")\n'
+              '    if updated != content:\n'
+              '        path.write_text(updated, encoding="utf-8", newline="")\n'
+              '\n'
+              '\n'
+              'def sync() -> None:\n'
+              '    version, build, semver, android_code = read_version()\n'
+              "    # Android's user-visible version must match the Windows release label and\n"
+              '    # must not expose the internal SemVer build prerelease suffix.\n'
+              '    label = f"{version}.{build}"\n'
+              '\n'
+              '    replace_one(ROOT / "package.json", r\'("version"\\s*:\\s*")[^"]+("\\s*,)\', rf\'\\g<1>{semver}\\2\', "package.json version")\n'
+              '    replace_one(ROOT / "package-lock.json", r\'("name": "nodesend",\\s*"version": ")[^"]+\', rf\'\\g<1>{semver}\', "package-lock root version")\n'
+              '    replace_one(ROOT / "package-lock.json", r\'("": \\{\\s*"name": "nodesend",\\s*"version": ")[^"]+\', rf\'\\g<1>{semver}\', "package-lock package version")\n'
+              '    replace_one(ROOT / "src-tauri/tauri.conf.json", r\'("version"\\s*:\\s*")[^"]+("\\s*,)\', rf\'\\g<1>{semver}\\2\', "Tauri version")\n'
+              '    replace_one(\n'
+              '        ROOT / "src-tauri/tauri.conf.json",\n'
+              '        r\'("wix"\\s*:\\s*\\{\\s*"version"\\s*:\\s*")[^"]+(")\',\n'
+              "        rf'\\g<1>{version}.{build}\\2',\n"
+              '        "MSI version",\n'
+              '    )\n'
+              '    replace_one(ROOT / "src-tauri/installer/nsis-hooks.nsh", r\'(?m)^!define NODESEND_PUBLIC_VERSION "[^"]+"$\', f\'!define NODESEND_PUBLIC_VERSION "{label}"\', "NSIS display version")\n'
+              '    replace_one(ROOT / "src-tauri/Cargo.toml", r\'(?m)^(version\\s*=\\s*")[^"]+(")\', rf\'\\g<1>{semver}\\2\', "Cargo package version")\n'
+              '    replace_one(ROOT / "src-tauri/Cargo.lock", r\'(?m)(^name = "nodesend"\\s+version = ")[^"]+(\\")\', rf\'\\g<1>{semver}\\2\', "Cargo lock package version")\n'
+              '    # Gradle reads version.json. A clean checkout has no Tauri-generated properties.\n'
+              '    android_properties = ROOT / "src-tauri/gen/android/app/tauri.properties"\n'
+              '    if android_properties.is_file():\n'
+              '        replace_one(android_properties, r\'(?m)^tauri\\.android\\.versionName=.*$\', f"tauri.android.versionName={label}", "Android version name")\n'
+              '        replace_one(android_properties, r\'(?m)^tauri\\.android\\.versionCode=.*$\', f"tauri.android.versionCode={android_code}", "Android version code")\n'
+              '    print(f"NodeSend version synchronized: {label} (internal: {semver}; Android versionCode: {android_code})")\n'
+              '\n'
+              '\n'
+              'def increment() -> None:\n'
+              '    data = json.loads(VERSION_FILE.read_text(encoding="utf-8"))\n'
+              '    _, build, _, _ = read_version()\n'
+              '    if build >= 999:\n'
+              '        raise SystemExit("Build number reached 999. Set a new product version and reset build to 1 in version.json.")\n'
+              '    data["build"] = build + 1\n'
+              '    VERSION_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8", newline="")\n'
+              '    sync()\n'
+              '\n'
+              '\n'
+              'def main() -> None:\n'
+              '    parser = argparse.ArgumentParser(description=__doc__)\n'
+              '    parser.add_argument("action", choices=("sync", "increment"), help="sync metadata or manually increment the build number")\n'
+              '    args = parser.parse_args()\n'
+              '    if args.action == "sync":\n'
+              '        sync()\n'
+              '    else:\n'
+              '        increment()\n'
+              '\n'
+              '\n'
+              'if __name__ == "__main__":\n'
+              '    main()\n'
+          )
+          (tools / 'version.py').write_bytes(source.encode('utf-8'))
+          source = (
+              "$ErrorActionPreference = 'Stop'\n"
+              '$projectRoot = Split-Path $PSScriptRoot -Parent\n'
+              "$versionScript = Join-Path $PSScriptRoot 'version.py'\n"
+              '$releaseCommitFiles = @(\n'
+              "    'CHANGELOG.md',\n"
+              "    'version.json',\n"
+              "    'package.json',\n"
+              "    'package-lock.json',\n"
+              "    'src-tauri/tauri.conf.json',\n"
+              "    'src-tauri/Cargo.toml',\n"
+              "    'src-tauri/Cargo.lock',\n"
+              "    'src-tauri/installer/nsis-hooks.nsh',\n"
+              "    'updates/stable/latest.json'\n"
+              ')\n'
+              '$git = Get-Command git -ErrorAction SilentlyContinue\n'
+              "if (-not $git) { throw 'Git is required to commit and push the updater manifest before publishing.' }\n"
+              '& $git.Source -C $projectRoot diff --cached --quiet\n'
+              "if ($LASTEXITCODE -ne 0) { throw 'The Git index has staged changes. Commit or unstage them before running the release script.' }\n"
+              '$originalHead = (& $git.Source -C $projectRoot rev-parse HEAD).Trim()\n'
+              "if ($LASTEXITCODE -ne 0 -or -not $originalHead) { throw 'Could not determine the current Git commit.' }\n"
+              '\n'
+              'function Get-RemoteMainHead([string]$Remote, [string]$ExpectedHead) {\n'
+              "    if ($Remote -eq 'gitcode') {\n"
+              "        & $git.Source -C $projectRoot -c http.proxy= fetch $Remote '+refs/heads/main:refs/remotes/gitcode/main'\n"
+              '    } else {\n'
+              "        & $git.Source -C $projectRoot fetch $Remote '+refs/heads/main:refs/remotes/origin/main'\n"
+              '    }\n'
+              '    if ($LASTEXITCODE -ne 0) { throw "Could not fetch $Remote/main before release." }\n'
+              '    $remoteHead = (& $git.Source -C $projectRoot rev-parse "refs/remotes/$Remote/main").Trim()\n'
+              '    if ($LASTEXITCODE -ne 0 -or -not $remoteHead) { throw "Could not read $Remote/main after fetching." }\n'
+              '    & $git.Source -C $projectRoot merge-base --is-ancestor $remoteHead $ExpectedHead\n'
+              '    if ($LASTEXITCODE -ne 0) { throw "$Remote/main contains commits that are not in the local release branch. Integrate them before publishing." }\n'
+              '    return $remoteHead\n'
+              '}\n'
+              '\n'
+              '$python = Get-Command python -ErrorAction SilentlyContinue\n'
+              "if (-not $python) { throw 'Python 3 is required to increment the release build number.' }\n"
+              '\n'
+              "$currentVersion = Get-Content -LiteralPath (Join-Path $projectRoot 'version.json') -Raw | ConvertFrom-Json\n"
+              "$changelogPath = Join-Path $projectRoot 'CHANGELOG.md'\n"
+              'if (-not (Test-Path -LiteralPath $changelogPath -PathType Leaf)) { throw "Changelog not found: $changelogPath" }\n'
+              "$currentVersionPattern = '(?m)^## \\[' + [regex]::Escape([string]$currentVersion.version) + '\\] - \\d{4}-\\d{2}-\\d{2}$'\n"
+              'if (-not (Select-String -LiteralPath $changelogPath -Pattern $currentVersionPattern -Quiet)) {\n'
+              '    throw "Release notes for version $($currentVersion.version) were not found in $changelogPath."\n'
+              '}\n'
+              '\n'
+              '$changelog = Get-Content -LiteralPath $changelogPath -Raw -Encoding UTF8\n'
+              "$sectionPattern = '(?ms)^## \\[' + [regex]::Escape([string]$currentVersion.version) + '\\] - \\d{4}-\\d{2}-\\d{2}\\s*\\r?\\n(.*?)(?=^## \\[|\\z)'\n"
+              '$section = [regex]::Match($changelog, $sectionPattern)\n'
+              'if (-not $section.Success) { throw "Release notes for version $($currentVersion.version) were not found in $changelogPath." }\n'
+              '$notes = $section.Groups[1].Value.Trim()\n'
+              '\n'
+              'function Get-SavedCredential([string]$HostName) {\n'
+              "    $request = 'protocol=https' + [Environment]::NewLine + 'host=' + $HostName + [Environment]::NewLine + [Environment]::NewLine\n"
+              '    $lines = $request | git credential fill 2>$null\n'
+              '    if ($LASTEXITCODE -ne 0) { throw "No saved Git Credential Manager credential for $HostName." }\n'
+              '    $values = @{}\n'
+              '    foreach ($line in $lines) {\n'
+              "        $separator = $line.IndexOf('=')\n"
+              '        if ($separator -gt 0) { $values[$line.Substring(0, $separator)] = $line.Substring($separator + 1) }\n'
+              '    }\n'
+              '    if (-not $values.password) { throw "No API token is available for $HostName in Git Credential Manager." }\n'
+              '    return $values\n'
+              '}\n'
+              '\n'
+              'function New-ApiClient([string]$Token, [bool]$UseProxy) {\n'
+              '    $handler = [System.Net.Http.HttpClientHandler]::new()\n'
+              '    $handler.UseProxy = $UseProxy\n'
+              '    $client = [System.Net.Http.HttpClient]::new($handler)\n'
+              "    $null = $client.DefaultRequestHeaders.UserAgent.ParseAdd('NodeSend-Release-Publisher')\n"
+              "    $null = $client.DefaultRequestHeaders.Accept.ParseAdd('application/vnd.github+json')\n"
+              "    if ($Token) { $client.DefaultRequestHeaders.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $Token) }\n"
+              '    return @{ Client = $client; Handler = $handler }\n'
+              '}\n'
+              '\n'
+              'function Send-JsonRequest($Client, [string]$Method, [string]$Uri, $Body = $null, [switch]$AllowNotFound) {\n'
+              '    $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($Method), $Uri)\n'
+              '    if ($null -ne $Body) {\n'
+              '        $json = $Body | ConvertTo-Json -Depth 20 -Compress\n'
+              "        $request.Content = [System.Net.Http.StringContent]::new($json, [System.Text.Encoding]::UTF8, 'application/json')\n"
+              '    }\n'
+              '    try {\n'
+              '        $response = $Client.SendAsync($request).GetAwaiter().GetResult()\n'
+              '        if (-not $response.IsSuccessStatusCode) {\n'
+              '            if ($AllowNotFound -and [int]$response.StatusCode -eq 404) { return $null }\n'
+              '            $details = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()\n'
+              '            if ($details.Length -gt 1200) { $details = $details.Substring(0, 1200) }\n'
+              '            throw "Release API request failed: $Method $($request.RequestUri.Host) ($([int]$response.StatusCode)): $details"\n'
+              '        }\n'
+              '        $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()\n'
+              '        if ($text) { return ($text | ConvertFrom-Json) }\n'
+              '    } finally { $request.Dispose() }\n'
+              '}\n'
+              '\n'
+              'function Get-PlainNote([string]$Line) {\n'
+              "    $value = $Line.Trim() -replace '^[-*+]\\s+', ''\n"
+              "    $value = [regex]::Replace($value, '\\[([^\\]]+)\\]\\([^)]+\\)', '$1')\n"
+              "    $value = $value -replace '`', ''\n"
+              "    $value = $value -replace '\\*\\*|__|\\*|_', ''\n"
+              '    return $value.Trim()\n'
+              '}\n'
+              '\n'
+              'function Get-NoteWords([string]$Line) {\n'
+              "    $plain = (Get-PlainNote $Line).ToLowerInvariant() -replace '[^\\p{L}\\p{Nd}]+', ' '\n"
+              "    return @($plain.Split(' ', [StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object {\n"
+              "        switch ($_) { 'improved' { 'improve' } 'added' { 'add' } 'updated' { 'update' } 'fixed' { 'fix' } default { $_ } }\n"
+              '    } | Sort-Object -Unique)\n'
+              '}\n'
+              '\n'
+              'function Test-SameNote([string]$Left, [string]$Right) {\n'
+              '    $leftWords = @(Get-NoteWords $Left)\n'
+              '    $rightWords = @(Get-NoteWords $Right)\n'
+              '    if ($leftWords.Count -eq 0 -or $rightWords.Count -eq 0) { return $false }\n'
+              '    $intersection = @($leftWords | Where-Object { $_ -in $rightWords }).Count\n'
+              '    $union = @($leftWords + $rightWords | Sort-Object -Unique).Count\n'
+              '    return ($intersection / [double]$union) -ge 0.8\n'
+              '}\n'
+              '\n'
+              'function Get-NewReleaseNotes([string]$ChangelogSection, [string]$PublishedBody) {\n'
+              "    $publishedBullets = @([regex]::Matches($PublishedBody, '(?m)^\\s*[-*+]\\s+.+$') | ForEach-Object Value)\n"
+              "    $newBullets = @([regex]::Matches($ChangelogSection, '(?m)^\\s*[-*+]\\s+.+$') | ForEach-Object Value | Where-Object {\n"
+              '        $candidate = $_\n'
+              '        -not (@($publishedBullets | Where-Object { Test-SameNote $candidate $_ }).Count -gt 0)\n'
+              '    })\n'
+              '    return (($newBullets | ForEach-Object { Get-PlainNote $_ }) -join [Environment]::NewLine).Trim()\n'
+              '}\n'
+              '\n'
+              '$savedCredentials = @{\n'
+              "    github = Get-SavedCredential 'github.com'\n"
+              "    gitcode = Get-SavedCredential 'gitcode.com'\n"
+              '}\n'
+              '\n'
+              '$tag = "v$($currentVersion.version)"\n'
+              'if ($env:GITHUB_REF -cne "refs/tags/$tag") {\n'
+              '    throw "The pushed tag must match version.json: $tag."\n'
+              '}\n'
+              '$releaseName = "NodeSend $tag"\n'
+              "$targets = @('github', 'gitcode')\n"
+              '$clients = @{}\n'
+              'foreach ($target in $targets) {\n'
+              "    if ($target -eq 'github') {\n"
+              '        $clients.github = New-ApiClient $savedCredentials.github.password $true\n'
+              "        $base = 'https://api.github.com/repos/picdupe/NodeSend'\n"
+              '        $latestRelease = Send-JsonRequest $clients.github.Client \'GET\' "$base/releases/latest" $null -AllowNotFound\n'
+              '        $release = Send-JsonRequest $clients.github.Client \'GET\' "$base/releases/tags/$tag" $null -AllowNotFound\n'
+              '        $hasCurrentRelease = $null -ne $release\n'
+              '        if ($null -eq $release) {\n'
+              "            $release = [pscustomobject]@{ tag_name = $tag; body = ''; assets = @() }\n"
+              '            $clients.github.NeedsCreate = $true\n'
+              '        }\n'
+              "        if ($release.tag_name -ne $tag) { throw 'GitHub returned a different release tag.' }\n"
+              '        $clients.github.LatestRelease = $latestRelease\n'
+              '        $clients.github.HasCurrentRelease = $hasCurrentRelease\n'
+              '    } else {\n'
+              '        $clients.gitcode = New-ApiClient $null $false\n'
+              '        $token = [uri]::EscapeDataString($savedCredentials.gitcode.password)\n'
+              "        $base = 'https://api.gitcode.com/api/v5/repos/picdupe/NodeSend'\n"
+              '        $latestRelease = Send-JsonRequest $clients.gitcode.Client \'GET\' "$base/releases/latest`?access_token=$token" $null -AllowNotFound\n'
+              '        $release = Send-JsonRequest $clients.gitcode.Client \'GET\' "$base/releases/$tag`?access_token=$token" $null -AllowNotFound\n'
+              '        $hasCurrentRelease = $null -ne $release\n'
+              '        if ($null -eq $release) {\n'
+              "            $release = [pscustomobject]@{ tag_name = $tag; body = ''; assets = @() }\n"
+              '            $clients.gitcode.NeedsCreate = $true\n'
+              '        }\n'
+              "        if ($release.tag_name -ne $tag) { throw 'GitCode returned a different release tag.' }\n"
+              '        $clients.gitcode.Token = $token\n'
+              '        $clients.gitcode.LatestRelease = $latestRelease\n'
+              '        $clients.gitcode.HasCurrentRelease = $hasCurrentRelease\n'
+              '    }\n'
+              '    $clients[$target].Base = $base\n'
+              '    $clients[$target].Release = $release\n'
+              '}\n'
+              '\n'
+              '$updateNotes = Get-NewReleaseNotes $notes ([string]$clients.github.Release.body)\n'
+              '$gitcodeNotes = Get-NewReleaseNotes $notes ([string]$clients.gitcode.Release.body)\n'
+              'if ($updateNotes -cne $gitcodeNotes) {\n'
+              "    throw 'GitHub and GitCode release descriptions produce different update notes. Synchronize both release descriptions before building.'\n"
+              '}\n'
+              'if ([string]::IsNullOrWhiteSpace($updateNotes)) {\n'
+              '    $updateNotes = $notes\n'
+              '}\n'
+              "Write-Output 'New updater notes:'\n"
+              '$updateNotes -split \'\\r?\\n\' | ForEach-Object { Write-Output "  $_" }\n'
+              '\n'
+              "Write-Output 'Checking the remote main branches before building.'\n"
+              "$originHead = Get-RemoteMainHead 'origin' $originalHead\n"
+              "$gitcodeHead = Get-RemoteMainHead 'gitcode' $originalHead\n"
+              "if ($originHead -ne $originalHead) { throw 'The release tag must point to the current GitHub main tip.' }\n"
+              '\n'
+              "$githubLatestTag = if ($clients.github.LatestRelease) { [string]$clients.github.LatestRelease.tag_name } else { '' }\n"
+              "$gitcodeLatestTag = if ($clients.gitcode.LatestRelease) { [string]$clients.gitcode.LatestRelease.tag_name } else { '' }\n"
+              '$partialCurrentRelease = [bool]$clients.github.HasCurrentRelease -ne [bool]$clients.gitcode.HasCurrentRelease\n'
+              'if ($githubLatestTag -ine $gitcodeLatestTag -and -not $partialCurrentRelease) {\n'
+              "    $githubLabel = if ($githubLatestTag) { $githubLatestTag } else { '(none)' }\n"
+              "    $gitcodeLabel = if ($gitcodeLatestTag) { $gitcodeLatestTag } else { '(none)' }\n"
+              '    throw "The latest release tags differ between GitHub ($githubLabel) and GitCode ($gitcodeLabel). Synchronize both release pages before building."\n'
+              '}\n'
+              '\n'
+              '$latestTagForVersion = $githubLatestTag\n'
+              'if ($partialCurrentRelease) {\n'
+              '    $latestTagForVersion = if ($clients.github.HasCurrentRelease) { $githubLatestTag } else { $gitcodeLatestTag }\n'
+              '    if ($latestTagForVersion -ine $tag) {\n'
+              '        throw "A partial release exists for $tag, but that repository\'s latest release is $latestTagForVersion. Refusing to resume against an older release."\n'
+              '    }\n'
+              '    Write-Output "Detected a partially published $tag release; preserving build $($currentVersion.build) while completing both release pages."\n'
+              '}\n'
+              '\n'
+              "$remoteVersionText = $latestTagForVersion -replace '^v', ''\n"
+              "if ($remoteVersionText -and $remoteVersionText -notmatch '^\\d+\\.\\d+\\.\\d+$') {\n"
+              '    throw "The latest release tag is not a semantic product version: $latestTagForVersion."\n'
+              '}\n'
+              '$remoteVersion = if ($remoteVersionText) { [version]$remoteVersionText } else { $null }\n'
+              '$localVersion = [version][string]$currentVersion.version\n'
+              '\n'
+              '$assetBuilds = @()\n'
+              "$assetPattern = '^NodeSend_(?:v)?' + [regex]::Escape([string]$currentVersion.version) + '\\.(\\d+)(?:_x64-setup\\.exe(?:\\.sig)?|_x64(?:_(?:zh-CN|zh-TW|en-US|ja-JP))?\\.msi|(?:-(?:arm64-v8a|armeabi-v7a|x86|x86_64))?-release\\.apk)$'\n"
+              'foreach ($target in $targets) {\n'
+              '    foreach ($asset in @($clients[$target].Release.assets)) {\n'
+              '        $assetName = [string]$asset.name\n'
+              '        $assetMatch = [regex]::Match($assetName, $assetPattern)\n'
+              '        if ($assetMatch.Success) {\n'
+              '            $assetBuilds += [int]$assetMatch.Groups[1].Value\n'
+              '        }\n'
+              '    }\n'
+              '}\n'
+              '\n'
+              '$publishedBuild = $null\n'
+              'if ($assetBuilds.Count -gt 0) {\n'
+              '    $publishedBuild = ($assetBuilds | Measure-Object -Maximum).Maximum\n'
+              '    Write-Output "Found published build $publishedBuild in release attachment names."\n'
+              '} elseif ($githubLatestTag -or $gitcodeLatestTag) {\n'
+              '    $remoteManifestBuilds = @()\n'
+              '    foreach ($remoteHead in @($originHead, $gitcodeHead)) {\n'
+              '        $remoteManifestJson = & $git.Source -C $projectRoot show "${remoteHead}:updates/stable/latest.json" 2>$null\n'
+              '        if ($LASTEXITCODE -ne 0 -or -not $remoteManifestJson) { continue }\n'
+              '        try { $remoteManifest = ($remoteManifestJson -join [Environment]::NewLine) | ConvertFrom-Json } catch { continue }\n'
+              "        $manifestMatch = [regex]::Match([string]$remoteManifest.version, '^' + [regex]::Escape([string]$currentVersion.version) + '-build\\.(\\d+)$')\n"
+              '        if ($manifestMatch.Success) { $remoteManifestBuilds += [int]$manifestMatch.Groups[1].Value }\n'
+              '    }\n'
+              '    if ($remoteManifestBuilds.Count -gt 0) {\n'
+              '        $publishedBuild = ($remoteManifestBuilds | Measure-Object -Maximum).Maximum\n'
+              '        Write-Output "Release attachments did not expose a build number; using remote latest.json build $publishedBuild."\n'
+              '    } elseif ($remoteVersion -and $remoteVersion -eq [version][string]$currentVersion.version) {\n'
+              "        throw 'Could not determine the published build from release attachment names or remote latest.json; refusing to guess and increment.'\n"
+              '    }\n'
+              '}\n'
+              '\n'
+              '$resumeBuild = $null\n'
+              'if ($null -ne $publishedBuild) {\n'
+              '    $localBuild = [int]$currentVersion.build\n'
+              "    $localManifestPath = Join-Path $projectRoot 'updates/stable/latest.json'\n"
+              '    $localManifestBuild = $null\n'
+              '    if (Test-Path -LiteralPath $localManifestPath -PathType Leaf) {\n'
+              '        $localManifest = Get-Content -LiteralPath $localManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json\n'
+              "        $localManifestMatch = [regex]::Match([string]$localManifest.version, '^' + [regex]::Escape([string]$currentVersion.version) + '-build\\.(\\d+)$')\n"
+              '        if ($localManifestMatch.Success) { $localManifestBuild = [int]$localManifestMatch.Groups[1].Value }\n'
+              '    }\n'
+              '    if ($null -ne $localManifestBuild -and $localManifestBuild -gt $publishedBuild -and $localManifestBuild -le $localBuild) {\n'
+              '        $resumeBuild = $localManifestBuild\n'
+              '    } elseif ($localBuild -gt $publishedBuild) {\n'
+              '        $resumeBuild = $localBuild\n'
+              '    }\n'
+              '}\n'
+              'if ($remoteVersion -and $remoteVersion -gt $localVersion) {\n'
+              '    throw "Remote release $latestTagForVersion is newer than local version $($currentVersion.version). Update version.json before publishing."\n'
+              '}\n'
+              '\n'
+              'if ($partialCurrentRelease) {\n'
+              '    & $python.Source $versionScript sync\n'
+              '} elseif ($remoteVersion -and $remoteVersion -eq $localVersion) {\n'
+              '    if ($null -ne $resumeBuild) {\n'
+              '        if ([int]$currentVersion.build -ne $resumeBuild) {\n'
+              "            $versionPath = Join-Path $projectRoot 'version.json'\n"
+              '            $currentVersion.build = $resumeBuild\n'
+              '            [System.IO.File]::WriteAllText($versionPath, (($currentVersion | ConvertTo-Json) + "`n"), [System.Text.UTF8Encoding]::new($false))\n'
+              '        }\n'
+              '        Write-Output "A release build $resumeBuild is already prepared locally; reusing it."\n'
+              '        & $python.Source $versionScript sync\n'
+              '    } else {\n'
+              '        if ($null -ne $publishedBuild -and [int]$currentVersion.build -le $publishedBuild) {\n'
+              '            $currentVersion.build = $publishedBuild\n'
+              "            $versionPath = Join-Path $projectRoot 'version.json'\n"
+              '            [System.IO.File]::WriteAllText($versionPath, (($currentVersion | ConvertTo-Json) + "`n"), [System.Text.UTF8Encoding]::new($false))\n'
+              '        }\n'
+              '        $publishedLabel = if ($null -ne $publishedBuild) { " after published build $publishedBuild" } else { \'\' }\n'
+              '        Write-Output "Remote release $latestTagForVersion already uses version $($currentVersion.version); incrementing the build number$publishedLabel."\n'
+              "        throw 'Set the next build number in version.json before pushing this release tag.'\n"
+              '    }\n'
+              '} else {\n'
+              "    $remoteLabel = if ($latestTagForVersion) { $latestTagForVersion } else { '(none)' }\n"
+              '    Write-Output "Remote latest release is $remoteLabel; keeping build $($currentVersion.build) for new version $($currentVersion.version)."\n'
+              '    & $python.Source $versionScript sync\n'
+              '}\n'
+              "if ($LASTEXITCODE -ne 0) { throw 'Could not synchronize the release build number.' }\n"
+              '\n'
+              "$versionData = Get-Content -LiteralPath (Join-Path $projectRoot 'version.json') -Raw | ConvertFrom-Json\n"
+              '$version = [string]$versionData.version\n'
+              '$build = [int]$versionData.build\n'
+              '$tag = "v$version"\n'
+              '$publicVersion = "$version.$build"\n'
+              "$manifestPath = Join-Path $projectRoot 'updates/stable/latest.json'\n"
+              '$installerName = "NodeSend_${publicVersion}_x64-setup.exe"\n'
+              '$androidName = "NodeSend_v${publicVersion}-arm64-v8a-release.apk"\n'
+              "$bundleDir = Join-Path $projectRoot 'src-tauri/target/release/bundle/nsis'\n"
+              "$msiBundleDir = Join-Path $projectRoot 'src-tauri/target/release/bundle/msi'\n"
+              '$files = @(\n'
+              "    @{ Name = $installerName; Path = Join-Path $bundleDir $installerName; Kind = 'installer' },\n"
+              '    @{ Name = "$installerName.sig"; Path = Join-Path $bundleDir "$installerName.sig"; Kind = \'signature\' },\n'
+              '    @{ Name = $androidName; Path = Join-Path $projectRoot "dist/Android/$androidName"; Kind = \'android\' },\n'
+              '    @{ Name = "NodeSend_${publicVersion}_x64.msi"; Path = Join-Path $msiBundleDir "NodeSend_${publicVersion}_x64.msi"; Kind = \'msi\' }\n'
+              ')\n'
+              '\n'
+              '$resumePreparedRelease = $false\n'
+              'foreach ($architecture in @(\n'
+              "    @{ Label = 'x86'; Target = 'i686-pc-windows-msvc'; Platform = 'windows-i686' },\n"
+              "    @{ Label = 'arm64'; Target = 'aarch64-pc-windows-msvc'; Platform = 'windows-aarch64' }\n"
+              ')) {\n'
+              '    $name = "NodeSend_${publicVersion}_$($architecture.Label)-setup.exe"\n'
+              '    $directory = Join-Path $projectRoot "src-tauri/target/$($architecture.Target)/release/bundle/nsis"\n'
+              "    $files += @{ Name = $name; Path = Join-Path $directory $name; Kind = 'installer'; Platform = $architecture.Platform }\n"
+              '    $files += @{ Name = "$name.sig"; Path = Join-Path $directory "$name.sig"; Kind = \'signature\' }\n'
+              '}\n'
+              "foreach ($suffix in @('-armeabi-v7a', '-x86', '-x86_64', '')) {\n"
+              '    $apkName = "NodeSend_v${publicVersion}${suffix}-release.apk"\n'
+              '    $files += @{ Name = $apkName; Path = Join-Path $projectRoot "dist/Android/$apkName"; Kind = \'android\' }\n'
+              '}\n'
+              'if ($partialCurrentRelease) {\n'
+              '    $missingArtifacts = @($files | Where-Object { -not (Test-Path -LiteralPath $_.Path -PathType Leaf) })\n'
+              '    if ($missingArtifacts.Count -gt 0) {\n'
+              '        throw "A partial $tag release already exists, but prepared artifacts are missing. Refusing to rebuild under an existing tag: $($missingArtifacts.Name -join \', \')."\n'
+              '    }\n'
+              '    $preparedManifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json\n'
+              '    $apkHash = (Get-FileHash -LiteralPath $files[2].Path -Algorithm SHA256).Hash.ToLowerInvariant()\n'
+              '    $installerSignature = (Get-Content -LiteralPath $files[1].Path -Raw).Trim()\n'
+              "    $committedVersionJson = & $git.Source -C $projectRoot show 'HEAD:version.json'\n"
+              "    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the prepared release version in HEAD.' }\n"
+              '    $committedVersion = $committedVersionJson | ConvertFrom-Json\n'
+              '    $preparedVersion = "$($currentVersion.version)-build.$($currentVersion.build)"\n'
+              '    $manifestMatches =\n'
+              '        $preparedManifest.version -ceq $preparedVersion -and\n'
+              '        $preparedManifest.notes -ceq $updateNotes -and\n'
+              '        $preparedManifest.android.sha256.ToLowerInvariant() -ceq $apkHash -and\n'
+              "        $preparedManifest.platforms.'windows-x86_64'.signature -ceq $installerSignature -and\n"
+              "        $preparedManifest.platforms.'windows-x86_64'.url.EndsWith($installerName, [StringComparison]::Ordinal) -and\n"
+              '        $preparedManifest.android.url.EndsWith($androidName, [StringComparison]::Ordinal)\n'
+              '    if (-not $manifestMatches -or\n'
+              '        $committedVersion.version -cne $currentVersion.version -or\n'
+              '        [int]$committedVersion.build -ne [int]$currentVersion.build) {\n'
+              '        throw "A partial $tag release exists, but the prepared artifacts do not match the versioned manifest already pushed to main. Refusing to rebuild or move the existing tag."\n'
+              '    }\n'
+              '    $resumePreparedRelease = $true\n'
+              '    Write-Output "Reusing the validated $publicVersion artifacts and manifest already pushed to main."\n'
+              '}\n'
+              '\n'
+              'if (-not $resumePreparedRelease) {\n'
+              "    foreach ($platform in @('windows', 'android', 'linux')) {\n"
+              '        $directory = Join-Path $projectRoot "release-input/$platform"\n'
+              "        $builtVersion = Get-Content (Join-Path $directory 'version.json') -Raw | ConvertFrom-Json\n"
+              '        if ($builtVersion.version -cne $version -or [int]$builtVersion.build -ne $build) {\n'
+              '            throw "The $platform build does not match $publicVersion. Set the next build number in version.json before tagging."\n'
+              '        }\n'
+              '    }\n'
+              '    foreach ($file in $files) {\n'
+              "        $platform = if ($file.Kind -eq 'android') { 'android' } else { 'windows' }\n"
+              '        New-Item -ItemType Directory -Force (Split-Path -Parent $file.Path) | Out-Null\n'
+              '        Copy-Item -LiteralPath (Join-Path $projectRoot "release-input/$platform/$($file.Name)") -Destination $file.Path\n'
+              '    }\n'
+              "    $merged = Get-Content 'release-input/windows/latest.json' -Raw | ConvertFrom-Json -AsHashtable\n"
+              "    $android = Get-Content 'release-input/android/latest.json' -Raw | ConvertFrom-Json -AsHashtable\n"
+              "    $linux = Get-Content 'release-input/linux/latest.json' -Raw | ConvertFrom-Json -AsHashtable\n"
+              '    if ($merged.version -cne $android.version -or $merged.version -cne $linux.version -or\n'
+              '        $merged.version -cne "$version-build.$build") { throw \'Platform manifests have different versions.\' }\n'
+              '    $merged.android = $android.android\n'
+              "    $merged.platforms['linux-x86_64'] = $linux.platforms['linux-x86_64']\n"
+              "    $linuxPackage = $merged.platforms['linux-x86_64']\n"
+              "    $imageName = \"NodeSend_v${publicVersion}_x86_64.AppImage\"\n"
+              "    $imagePath = Join-Path $projectRoot \"release-input/linux/$imageName\"\n"
+              "    if (-not (Test-Path -LiteralPath $imagePath -PathType Leaf) -or\n"
+              "        -not $linuxPackage -or -not $linuxPackage.url.EndsWith($imageName, [StringComparison]::Ordinal) -or\n"
+              "        $linuxPackage.signature -cne (Get-Content -LiteralPath \"$imagePath.sig\" -Raw).Trim()) {\n"
+              "        throw 'Linux updater metadata does not match the signed AppImage.'\n"
+              "    }\n"
+              "    foreach ($asset in Get-ChildItem 'release-input/linux' -File) {\n"
+              "        if ($asset.Name -notin @('version.json', 'latest.json')) {\n"
+              "            $files += @{ Name = $asset.Name; Path = $asset.FullName; Kind = 'linux' }\n"
+              '        }\n'
+              '    }\n'
+              '    $merged | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $manifestPath -Encoding UTF8\n'
+              '}\n'
+              '\n'
+              'if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "Updater manifest not found: $manifestPath" }\n'
+              'foreach ($file in $files) {\n'
+              '    if (-not (Test-Path -LiteralPath $file.Path -PathType Leaf)) { throw "Build artifact not found: $($file.Path)" }\n'
+              '    $file.Size = (Get-Item -LiteralPath $file.Path).Length\n'
+              '    $file.Sha256 = (Get-FileHash -LiteralPath $file.Path -Algorithm SHA256).Hash.ToLowerInvariant()\n'
+              '}\n'
+              '\n'
+              '$manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json\n'
+              'if ($manifest.version -ne "$version-build.$build") { throw \'Updater manifest version does not match version.json.\' }\n'
+              "if ($manifest.platforms.'windows-x86_64'.signature -ne (Get-Content -LiteralPath $files[1].Path -Raw).Trim()) {\n"
+              "    throw 'Windows installer signature does not match updates/stable/latest.json.'\n"
+              '}\n'
+              'foreach ($installer in ($files | Where-Object { $_.Platform })) {\n'
+              '    $platform = $manifest.platforms.($installer.Platform)\n'
+              '    $signature = (Get-Content -LiteralPath "$($installer.Path).sig" -Raw).Trim()\n'
+              '    if (-not $platform -or $platform.signature -cne $signature -or\n'
+              '        -not $platform.url.EndsWith($installer.Name, [StringComparison]::Ordinal)) {\n'
+              '        throw "Updater metadata does not match $($installer.Name)."\n'
+              '    }\n'
+              '}\n'
+              "if ($manifest.android.sha256.ToLowerInvariant() -ne $files[2].Sha256) { throw 'Android APK SHA-256 does not match updates/stable/latest.json.' }\n"
+              "foreach ($apk in ($files | Where-Object Kind -eq 'android')) {\n"
+              "    $abi = if ($apk.Name -match '-(arm64-v8a|armeabi-v7a|x86|x86_64)-release\\.apk$') {\n"
+              '        $Matches[1]\n'
+              '    } else {\n'
+              "        'universal'\n"
+              '    }\n'
+              '    $artifact = $manifest.android.packages.$abi\n'
+              '    if (-not $artifact -or $artifact.sha256 -cne $apk.Sha256 -or\n'
+              '        -not $artifact.url.EndsWith($apk.Name, [StringComparison]::Ordinal)) {\n'
+              '        throw "Android update metadata does not match the $abi APK."\n'
+              '    }\n'
+              '}\n'
+              "if (-not $manifest.platforms.'windows-x86_64'.url.EndsWith($installerName, [StringComparison]::Ordinal) -or\n"
+              '    -not $manifest.android.url.EndsWith($androidName, [StringComparison]::Ordinal)) {\n'
+              "    throw 'Updater manifest download URLs do not match the build artifacts.'\n"
+              '}\n'
+              '$manifest.notes = $updateNotes\n'
+              'if (-not $resumePreparedRelease) {\n'
+              '    $manifest | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $manifestPath -Encoding UTF8\n'
+              '}\n'
+              '$manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json\n'
+              "if ($manifest.notes -cne $updateNotes) { throw 'Updater notes do not match the new changelog entries.' }\n"
+              '\n'
+              'if ($resumePreparedRelease) {\n'
+              "    Write-Output 'Reusing the updater manifest commit already pushed to both repositories.'\n"
+              '} else {\n'
+              "Write-Output 'Preparing the updater manifest commit.'\n"
+              '& $git.Source -C $projectRoot add -- $releaseCommitFiles\n'
+              "if ($LASTEXITCODE -ne 0) { throw 'Could not stage the fixed release metadata file list.' }\n"
+              '$stagedFiles = @(& $git.Source -C $projectRoot diff --cached --name-only)\n'
+              "if ($LASTEXITCODE -ne 0) { throw 'Could not verify the staged release metadata file list.' }\n"
+              '$unexpectedStagedFiles = @($stagedFiles | Where-Object { $_ -notin $releaseCommitFiles })\n'
+              'if ($unexpectedStagedFiles.Count -gt 0) { throw "Unexpected staged files: $($unexpectedStagedFiles -join \', \')" }\n'
+              '& $git.Source -C $projectRoot diff --cached --quiet\n'
+              "if ($LASTEXITCODE -eq 0) { throw 'No release metadata changes were staged.' }\n"
+              '& $git.Source -C $projectRoot commit -m "chore(release): update metadata for $tag"\n'
+              "if ($LASTEXITCODE -ne 0) { throw 'Could not commit the updater manifest and version metadata.' }\n"
+              '\n'
+              '\n'
+              '}\n'
+              '\n'
+              'foreach ($target in $targets) {\n'
+              '    $entry = $clients[$target]\n'
+              '    if (-not $entry.NeedsCreate) { continue }\n'
+              "    if ($target -eq 'github') {\n"
+              '        $entry.Release = Send-JsonRequest $entry.Client \'POST\' "$($entry.Base)/releases" @{\n'
+              '            tag_name = $tag; target_commitish = $originalHead; name = $releaseName; body = $notes;\n'
+              '            draft = $false; prerelease = $false\n'
+              '        }\n'
+              '    } else {\n'
+              '        $entry.Release = Send-JsonRequest $entry.Client \'POST\' "$($entry.Base)/releases`?access_token=$($entry.Token)" @{\n'
+              '            tag_name = $tag; target_commitish = $originalHead; name = $releaseName; body = $notes;\n'
+              '            prerelease = $false\n'
+              '        }\n'
+              '    }\n'
+              '    if ($entry.Release.tag_name -ne $tag) { throw "$target returned a different release tag after creation." }\n'
+              '    Write-Output "Created the $target release and tag $tag after pushing the release commit."\n'
+              '}\n'
+              '\n'
+              'foreach ($target in $targets) {\n'
+              '    $entry = $clients[$target]\n'
+              '    if ([string]$entry.Release.body -ceq $notes -and [string]$entry.Release.name -ceq $releaseName) { continue }\n'
+              "    if ($target -eq 'github') {\n"
+              '        $entry.Release = Send-JsonRequest $entry.Client \'PATCH\' "$($entry.Base)/releases/$($entry.Release.id)" @{ name = $releaseName; body = $notes }\n'
+              '    } else {\n'
+              '        $entry.Release = Send-JsonRequest $entry.Client \'PATCH\' "$($entry.Base)/releases/$tag`?access_token=$($entry.Token)" @{ name = $releaseName; body = $notes }\n'
+              '    }\n'
+              '    Write-Output "Updated the $target release description from CHANGELOG.md."\n'
+              '}\n'
+              '\n'
+              'Write-Output "Release: $tag"\n'
+              'Write-Output "Notes:   $changelogPath [$version]"\n'
+              "Write-Output 'Validated release artifacts:'\n"
+              '$files | ForEach-Object { Write-Output ("  {0}  {1:N0} bytes  SHA-256 {2}" -f $_.Name, $_.Size, $_.Sha256) }\n'
+              '\n'
+              'function Send-FileRequest($Client, [string]$Method, [string]$Uri, [string]$Path, [hashtable]$Headers = @{}) {\n'
+              '    $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($Method), $Uri)\n'
+              '    $stream = [System.IO.File]::OpenRead($Path)\n'
+              '    try {\n'
+              '        $content = [System.Net.Http.StreamContent]::new($stream)\n'
+              "        $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/octet-stream')\n"
+              '        $request.Content = $content\n'
+              '        foreach ($name in $Headers.Keys) {\n'
+              "            if ($name -eq 'Content-Type') { $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse([string]$Headers[$name]) }\n"
+              '            else { $null = $request.Headers.TryAddWithoutValidation([string]$name, [string]$Headers[$name]) }\n'
+              '        }\n'
+              '        $response = $Client.SendAsync($request).GetAwaiter().GetResult()\n'
+              '        if (-not $response.IsSuccessStatusCode) { throw "Release attachment upload failed: $([IO.Path]::GetFileName($Path)) ($([int]$response.StatusCode))." }\n'
+              '        return $response\n'
+              '    } finally { $request.Dispose(); $stream.Dispose() }\n'
+              '}\n'
+              '\n'
+              'function Get-ManagedOldAssets($Assets, [string[]]$CurrentNames) {\n'
+              '    $patterns = @(\n'
+              "        '^NodeSend_\\d+\\.\\d+\\.\\d+\\.\\d+_(?:x64|x86|arm64)-setup\\.exe(?:\\.sig)?$',\n"
+              "        '^NodeSend_\\d+\\.\\d+\\.\\d+\\.\\d+_x64(?:_(zh-CN|zh-TW|en-US|ja-JP))?\\.msi$',\n"
+              "        '^NodeSend_v\\d+\\.\\d+\\.\\d+\\.\\d+(?:-(?:arm64-v8a|armeabi-v7a|x86|x86_64))?-release\\.apk$'\n"
+              '    )\n'
+              '    return @($Assets | Where-Object {\n'
+              '        $assetName = [string]$_.name\n'
+              '        $isManaged = $false\n'
+              '        foreach ($pattern in $patterns) { if ($assetName -match $pattern) { $isManaged = $true; break } }\n'
+              '        $isManaged -and $assetName -notin $CurrentNames\n'
+              '    })\n'
+              '}\n'
+              '\n'
+              '$currentNames = @($files | ForEach-Object Name)\n'
+              'try {\n'
+              '    foreach ($target in $targets) {\n'
+              '        $release = $clients[$target].Release\n'
+              '        foreach ($file in $files) {\n'
+              '            if (@($release.assets | Where-Object name -eq $file.Name).Count -gt 0) {\n'
+              '                throw "Target attachment already exists on $($target): $($file.Name). Increase the build number before publishing another build."\n'
+              '            }\n'
+              '        }\n'
+              '    }\n'
+              '\n'
+              '    foreach ($target in $targets) {\n'
+              '        $entry = $clients[$target]\n'
+              '        foreach ($file in $files) {\n'
+              "            if ($target -eq 'github') {\n"
+              "                $uploadBase = ([string]$entry.Release.upload_url) -replace '\\{\\?name,label\\}$', ''\n"
+              "                $uploadUri = $uploadBase + '?name=' + [uri]::EscapeDataString($file.Name)\n"
+              "                $null = Send-FileRequest $entry.Client 'POST' $uploadUri $file.Path\n"
+              '            } else {\n'
+              '                $url = "$($entry.Base)/releases/$tag/upload_url`?access_token=$($entry.Token)&file_name=$([uri]::EscapeDataString($file.Name))"\n'
+              "                $info = Send-JsonRequest $entry.Client 'GET' $url\n"
+              '                $uploadHeaders = @{}\n'
+              '                foreach ($property in $info.headers.PSObject.Properties) { $uploadHeaders[$property.Name] = [string]$property.Value }\n'
+              "                $null = Send-FileRequest $entry.Client 'PUT' ([string]$info.url) $file.Path $uploadHeaders\n"
+              '            }\n'
+              '        }\n'
+              '    }\n'
+              '\n'
+              '    foreach ($target in $targets) {\n'
+              '        $entry = $clients[$target]\n'
+              '        if ($target -eq \'github\') { $updated = Send-JsonRequest $entry.Client \'GET\' "$($entry.Base)/releases/tags/$tag" }\n'
+              '        else { $updated = Send-JsonRequest $entry.Client \'GET\' "$($entry.Base)/releases/$tag`?access_token=$($entry.Token)" }\n'
+              '        foreach ($file in $files) {\n'
+              '            $asset = @($updated.assets | Where-Object name -eq $file.Name)\n'
+              '            if ($asset.Count -ne 1 -or [long]$asset[0].size -ne [long]$file.Size) { throw "Uploaded asset verification failed on $($target): $($file.Name)." }\n'
+              '        }\n'
+              "        if ($target -eq 'github') {\n"
+              '            $oldAssets = Get-ManagedOldAssets $updated.assets $currentNames\n'
+              '            foreach ($asset in $oldAssets) { $null = Send-JsonRequest $entry.Client \'DELETE\' "$($entry.Base)/releases/assets/$($asset.id)" }\n'
+              '            $null = Send-JsonRequest $entry.Client \'PATCH\' "$($entry.Base)/releases/$($updated.id)" @{ name = $releaseName; body = $notes }\n'
+              '        } else {\n'
+              '            $oldAssets = Get-ManagedOldAssets $updated.assets $currentNames\n'
+              '            foreach ($asset in $oldAssets) {\n'
+              '                $deleteUri = "$($entry.Base)/releases/$tag/attach_files/$($asset.id)`?access_token=$($entry.Token)"\n'
+              "                $null = Send-JsonRequest $entry.Client 'DELETE' $deleteUri\n"
+              '            }\n'
+              '            $null = Send-JsonRequest $entry.Client \'PATCH\' "$($entry.Base)/releases/$tag`?access_token=$($entry.Token)" @{ name = $releaseName; body = $notes }\n'
+              '        }\n'
+              '    }\n'
+              '\n'
+              '    if (-not $resumePreparedRelease) {\n'
+              "Write-Output 'Pushing verified release metadata to GitHub and GitCode.'\n"
+              "& $git.Source -C $projectRoot push origin 'HEAD:refs/heads/main'\n"
+              "if ($LASTEXITCODE -ne 0) { throw 'Could not push the amended release commit to GitHub; release publishing stopped.' }\n"
+              "& $git.Source -C $projectRoot -c http.proxy= push gitcode 'HEAD:refs/heads/main'\n"
+              "if ($LASTEXITCODE -ne 0) { throw 'Could not push the amended release commit to GitCode; release publishing stopped.' }\n"
+              '    }\n'
+              '    Write-Output "Updated existing release $tag on: $($targets -join \', \')"\n'
+              "    Write-Output 'Uploaded the Windows installers and Android per-ABI and universal APKs; replaced older matching attachments and synchronized the local release notes.'\n"
+              '} finally {\n'
+              '    foreach ($entry in $clients.Values) {\n'
+              '        if ($entry.Client) { $entry.Client.Dispose() }\n'
+              '        if ($entry.Handler) { $entry.Handler.Dispose() }\n'
+              '    }\n'
+              '}\n'
+          )
+          (tools / 'release.ps1').write_bytes(source.encode('utf-8-sig'))
 
       - name: Configure release credentials
         shell: pwsh
@@ -81,42 +2351,20 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 
-      - name: Configure release signing keys
-        shell: pwsh
-        env:
-          TAURI_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.NODESEND_ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEY_ALIAS: ${{ secrets.NODESEND_ANDROID_KEY_ALIAS }}
-          ANDROID_STORE_PASSWORD: ${{ secrets.NODESEND_ANDROID_STORE_PASSWORD }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.NODESEND_ANDROID_KEY_PASSWORD }}
-        run: |
-          if (-not $env:TAURI_SIGNING_KEY) { throw 'Configure TAURI_SIGNING_PRIVATE_KEY in repository secrets.' }
-          if (-not $env:ANDROID_KEYSTORE_BASE64) { throw 'Configure NODESEND_ANDROID_KEYSTORE_BASE64 in repository secrets.' }
-          New-Item -ItemType Directory -Force signing | Out-Null
-          $updaterKeyPath = Join-Path (Get-Location) 'signing/nodesend-updater.key'
-          [IO.File]::WriteAllText($updaterKeyPath, $env:TAURI_SIGNING_KEY, [Text.UTF8Encoding]::new($false))
-          "TAURI_SIGNING_PRIVATE_KEY=$updaterKeyPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$env:TAURI_SIGNING_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          $keystorePath = Join-Path (Get-Location) 'signing/nodesend-upload.keystore'
-          [IO.File]::WriteAllBytes($keystorePath, [Convert]::FromBase64String($env:ANDROID_KEYSTORE_BASE64))
-          "NODESEND_KEYSTORE=$keystorePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "NODESEND_KEY_ALIAS=$env:ANDROID_KEY_ALIAS" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "NODESEND_STORE_PASSWORD=$env:ANDROID_STORE_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "NODESEND_KEY_PASSWORD=$env:ANDROID_KEY_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Build and publish release from CI
-        id: publish
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: release-input/windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-android
+          path: release-input/android
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: release-input/linux
+      - name: Publish all release packages
         shell: pwsh
         env:
           GIT_TERMINAL_PROMPT: '0'
-        run: |
-          ./ci/release.ps1
-          "metadata_commit=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
-
-  linux:
-    needs: release
-    uses: ./.github/workflows/linux-release.yml
-    with:
-      metadata_commit: ${{ needs.release.outputs.metadata_commit }}
-    secrets: inherit
+        run: ./.release-tools/release.ps1
