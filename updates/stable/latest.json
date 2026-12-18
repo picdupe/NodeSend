@@ -1,24 +1,24 @@
 {
-  "version": "0.1.8-build.136",
+  "version": "0.1.9-build.137",
   "protocol_version": 10,
-  "notes": "Expanded the HTTP share browser with login, file search, upload, download, and WebDAV support.\r\nAdded NodeSend download tasks initiated from the browser, with cache handling.\r\nImproved HTTP, FTP, and SMB share configuration, including share names, listen IPs, ports, and credential management.\r\nUpdated transfer recovery, connection status, and related UI messages.",
+  "notes": "Reworked direct transfers with in-memory write queues, resumable chunk tracking, and final manifest verification.\r\nTuned transfer concurrency and transport selection for different link speeds.\r\nBuild and publish Windows, Android, and Linux packages through CI.\r\nTransfer protocol v10 requires both peers to run a compatible version.",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR0EvUVJqK1ZkNDdMOWhrK1ljWHVwNmtBNC9iQkZhS3d3aUVhRngwdHJvanhSZ2xDVVQ3UmF0bGp0NzYzalNwRUZjUUZ3bmQxbU1EenZYSk5MRW9KT0FFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1MzY3MzgxCWZpbGU6Tm9kZVNlbmRfMC4xLjgtYnVpbGQuMTM2X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuOC1idWlsZC4xMzYKOTlRQktmSS96cnc1VlZWaUE4TGJmN0lXRHFyM3RHL09sempoWmc5WmwyZkJKak95Vjh6SUFEdWo2OWpvTERwN2RwbEtIUlk1VHlSK1dNaE16RjcxRHc9PQo=",
-      "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.8/NodeSend_0.1.8.136_x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR0toZTBNaWFRbjNHZm5RV1NnWHN6dEN4M3VXdHRPWi9sUlZTOUwwMlFGZVEwWERxb2c3V0hMTHBiTEpYSitRS254dDBGQ3VyNUFEL21nTUtFUGlJUEFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTYzODQ3CWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM3X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuOS1idWlsZC4xMzcKdTljNU13aWt4R2QzdW5UMHUwVjV4TFBDZUYvdUFISGp1RGpudUFFdElKQU5POUdLZ1Njb1FsQlNSTGVneGYxa1A2UDAxc3JlbVE4Z0l6UEVXTHNIQ1E9PQo=",
+      "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.137_x64-setup.exe",
       "fallback_urls": [
-        "https://github.com/picdupe/NodeSend/releases/download/v0.1.8/NodeSend_0.1.8.136_x64-setup.exe"
+        "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.137_x64-setup.exe"
       ]
     }
   },
   "release_page_url": "https://gitcode.com/picdupe/NodeSend/releases",
   "android": {
-    "version": "0.1.8.136",
-    "versionCode": 1080136,
-    "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.8/NodeSend_v0.1.8.136-arm64-v8a-release.apk",
+    "version": "0.1.9.137",
+    "versionCode": 1090137,
+    "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.137-arm64-v8a-release.apk",
     "fallbackUrls": [
-      "https://github.com/picdupe/NodeSend/releases/download/v0.1.8/NodeSend_v0.1.8.136-arm64-v8a-release.apk"
+      "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.137-arm64-v8a-release.apk"
     ],
-    "sha256": "22c435b2553b649e0edfb6e1b6b41a65fd167d5b366dbbc9d004320b2d3543ec"
+    "sha256": "ded05e5346e39fbc09d9a11e7a5ac6693fe800cb9df549e015a2a9dc28a7fad2"
   }
 }
