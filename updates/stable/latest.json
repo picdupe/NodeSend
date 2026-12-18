@@ -1,82 +1,82 @@
 {
-  "version": "0.1.9-build.138",
+  "version": "0.1.9-build.139",
   "protocol_version": 10,
-  "notes": "### Improved\r\n- Reworked direct transfers with in-memory write queues, resumable chunk tracking, and final manifest verification.\r\n- Tuned transfer concurrency and transport selection for different link speeds.\r\n- Build and publish Windows, Android, and Linux packages through CI.\r\n\r\n### Breaking changes\r\n- Transfer protocol v10 requires both peers to run a compatible version.",
+  "notes": "### Fixed\r\n- Render Markdown release notes in the in-app update dialog.\r\n\r\n### Improved\r\n- Reworked direct transfers with in-memory write queues, resumable chunk tracking, and final manifest verification.\r\n- Tuned transfer concurrency and transport selection for different link speeds.\r\n- Build and publish Windows, Android, and Linux packages through CI.\r\n\r\n### Breaking changes\r\n- Transfer protocol v10 requires both peers to run a compatible version.",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR0dFcVhER3lsWVVIQW45RUtQczlyY0hvMUR6VGl1bjI1MVJZLzd4MkhSNnJLUFp5TTVkcWxWVml6NTd6dTk4czlCRVdmSEVtMnY4VXUyZWVoN0RiWndzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTgyNzIzCWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM4X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuOS1idWlsZC4xMzgKVDNiS3kvWEx1TDU2TGg0czZ5UUhjeWRmMG9oTFp0NmlQNzZUY0lZYitiNGJBb1d2SzhyUExxZUwrTXdnZWoyTTlpUFU3TlJVTkFxRHcreWlSa0YvQ2c9PQo=",
-      "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.138_x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR1BrQUZnY3lGRUx0WmRWZHI2K0s3S0M5RGh5MGtzRW1HSytScmk4UDBLU1ZoVmVIaEltbUZFVXVwTXFUTjM3Tk8wNHEyak9BNVpqZEdvdGVNMnoyZ3dFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTg3MTY2CWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM5X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuOS1idWlsZC4xMzkKM3NtRDJ0Tk5vMlBuamhRbWEvcllPTlN6Q3ZLRVpHaENsTFBudW5SUHovYkZiUGlDU2VJblFqNEFQdEhVRVlPTWU5cnlpUzdkKzdpaC9iTXFIM2Y5Q2c9PQo=",
+      "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.139_x64-setup.exe",
       "fallback_urls": [
-        "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.138_x64-setup.exe"
+        "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.139_x64-setup.exe"
       ]
     },
     "windows-i686": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR09GeDNQTEM0WFdpVHUwZFh0aDVmYnFxMDFBOXp3Z3VqWjN4bDBYUC9sV0JPUzNLQ1pieklRRXZmU2Z0T1k2RWJWV2FZR2EzZmtHN0p4MnNtcCt0c2djPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTgzMTkyCWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM4X3g4Ni1zZXR1cC5leGUJdmVyc2lvbjowLjEuOS1idWlsZC4xMzgKd0Y0SGdET3paQmJKUVdiRE1LTDBPUkNvVGNtWXJ2OENxci9IaEViQ1JQaXpCQkdkNngvZStRSkRVZ2JPQlJSQXp1a0U1QTUreGNtSFRlUVR0eTR2RGc9PQo=",
-      "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.138_x86-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR0lrMlVuaVE4T0xFaTI1dkRZK0djWjdWOGJsbUg2YzRra3czZExRdS9uRGE4NEdmd3N4QituTDY3VUxlRkJFeFlJSy9QK0VxSkFtQVE1NDNNdmZUUVE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTg3NzI2CWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM5X3g4Ni1zZXR1cC5leGUJdmVyc2lvbjowLjEuOS1idWlsZC4xMzkKclJ2Sk41Ym5UTkxMQjFhdjBTblNtVS9EK0FqZ0RpZ3RVYmMrcGM0dEM2VjlsYTFkY2U0M1oxbmN5ZEFvdkM1R2VnWjNLOEhxK051MVpEbzVqTHNnQ0E9PQo=",
+      "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.139_x86-setup.exe",
       "fallback_urls": [
-        "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.138_x86-setup.exe"
+        "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.139_x86-setup.exe"
       ]
     },
     "windows-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR0FDdWVzR2hJVlBQY2NIWXJiNThzY0RRa055U2VZQVVaYmhqNmhYYURTMkdLMFYxK24vdFpYeWxGRUhCbmpCcXhBeW9jMGhZcHBwQnl1K0NVSVgvYmd3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTgzNjQ4CWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM4X2FybTY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMS45LWJ1aWxkLjEzOApGK1pwK0ZMTFZYaVloeStxbExQL2R1RmFRT3NyS2dYb2haWFhhcVF0RHVyNFJTdmhTQlc2ejhmL3ZVZ0daWGZTTHhkeU5HWmxoVFR0V2hyNEp5UzBBQT09Cg==",
-      "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.138_arm64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR0gwMkdRaXhqODFJNk5jMC9PelNVTGp5ZklSUGkyYXhKQmxMT2srKzNnamZ5cTEwMXVsWHNvaVdiNUNMU2d4YWFPZnBuZ240d3AvMTA5RkRaeVVHU0FnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTg4MjgzCWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM5X2FybTY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMS45LWJ1aWxkLjEzOQozNHBQTHB2SmtmZndXdzVGYnRrUHRHZWg1NklDUWp3bm42TUFVZE44NzI0RkpXVGlvOTRFeC8vbHlvQzRYQlZJUWpoN1psclR4MU93SDVQSlVyQm9EUT09Cg==",
+      "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.139_arm64-setup.exe",
       "fallback_urls": [
-        "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.138_arm64-setup.exe"
+        "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_0.1.9.139_arm64-setup.exe"
       ]
     },
     "linux-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR056d1pjNVQzRWdPVnYvUHRoeG40MVpOTmQ4UER4NGh6cEJFdlJTOFhaSGpjMUNucGc2aFBUY1o1aTNXcHUvTDlCN3NZQTkrRGx2eFZaT0l4T0ZRMUFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTgyNzkxCWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM4X2FtZDY0LkFwcEltYWdlCXZlcnNpb246MC4xLjktYnVpbGQuMTM4CmNkeGJsbzc3TE9WZGRORlNjK2lYWjRPV3NMVzdsalltYStlT3NieDd5bjVRZFQ3ZHZFOGFKSlcwenFNL1dpZFdBR0w4bEU4V0NVRi9EcmRzb0s3TURnPT0K",
-      "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138_x86_64.AppImage",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTQ0lzY3BXbTBMR0IxNC9GZnhQcENvR0JpZUZmZlJrek9uR1BOY0IzRmRyTDR0bVMvWXh4aVoySnpvN1VrdXpCbHA4WTlkVjRXM2ExZmNCWXF2K2tqbTJlQlFSU0QrMHdRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTg2OTMzCWZpbGU6Tm9kZVNlbmRfMC4xLjktYnVpbGQuMTM5X2FtZDY0LkFwcEltYWdlCXZlcnNpb246MC4xLjktYnVpbGQuMTM5Ck5rNm5Qeno2bGhjLzJlV3NRVU53R2pvdnlyU2dXSnlnN1MxMVFuOFpvdWlFZzRVQWkycXZwa2ZXRVYvQnh4TlBjVXJpSFBGeC9aeEIrK2JpSENhU0FnPT0K",
+      "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139_x86_64.AppImage",
       "fallback_urls": [
-        "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138_x86_64.AppImage"
+        "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139_x86_64.AppImage"
       ]
     }
   },
   "release_page_url": "https://gitcode.com/picdupe/NodeSend/releases",
   "android": {
-    "version": "0.1.9.138",
-    "versionCode": 1090138,
+    "version": "0.1.9.139",
+    "versionCode": 1090139,
     "packages": {
       "arm64-v8a": {
-        "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138-arm64-v8a-release.apk",
+        "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-arm64-v8a-release.apk",
         "fallbackUrls": [
-          "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138-arm64-v8a-release.apk"
+          "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-arm64-v8a-release.apk"
         ],
-        "sha256": "3a241ce9fda4283d228579c950d578fc6f8f98277f9405c0f955f96dc1bf92cd"
+        "sha256": "0fb8c7c8918e27176032146787ef83034d3429917e0596ec70088fc78d1ae3d2"
       },
       "armeabi-v7a": {
-        "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138-armeabi-v7a-release.apk",
+        "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-armeabi-v7a-release.apk",
         "fallbackUrls": [
-          "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138-armeabi-v7a-release.apk"
+          "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-armeabi-v7a-release.apk"
         ],
-        "sha256": "bd557caa99bbb7c9ebecdb8672ba6d0686be446b58cdb2f72bdaed3764253404"
+        "sha256": "298efc050307c4581548d489a27c32a38d3ae0060100a29e36a7bab34ccca6a0"
       },
       "x86": {
-        "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138-x86-release.apk",
+        "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-x86-release.apk",
         "fallbackUrls": [
-          "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138-x86-release.apk"
+          "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-x86-release.apk"
         ],
-        "sha256": "6ccaf8db7b79f03b09aec97cdbe0f27a07da6a584c6ad71f3cdfacd627fed1ab"
+        "sha256": "f8a8e7eeba0df174e77a788fc17fc468d9f5377f5af6d711c5a5f1e16c7fc738"
       },
       "x86_64": {
-        "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138-x86_64-release.apk",
+        "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-x86_64-release.apk",
         "fallbackUrls": [
-          "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138-x86_64-release.apk"
+          "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-x86_64-release.apk"
         ],
-        "sha256": "cc5752f44cabceba830fe2298ca64e5b6509c3097687f156750e66a4e98a3fb5"
+        "sha256": "f91ff9fb6673c9111ef2200ec3e1b9676de293400c3dfe96bf6d24daab3217ec"
       },
       "universal": {
-        "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138-universal-release.apk",
+        "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-universal-release.apk",
         "fallbackUrls": [
-          "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138-universal-release.apk"
+          "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-universal-release.apk"
         ],
-        "sha256": "008a887ecdd44021004ca2788904e448ea4295fb363e5fd1dd70d1115163b8fe"
+        "sha256": "f4d611d53164baf2e296c41f08f775f07e4e905e07ef47b14635a769b6b941d9"
       }
     },
-    "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138-arm64-v8a-release.apk",
+    "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-arm64-v8a-release.apk",
     "fallbackUrls": [
-      "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138-arm64-v8a-release.apk"
+      "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.139-arm64-v8a-release.apk"
     ],
-    "sha256": "3a241ce9fda4283d228579c950d578fc6f8f98277f9405c0f955f96dc1bf92cd"
+    "sha256": "0fb8c7c8918e27176032146787ef83034d3429917e0596ec70088fc78d1ae3d2"
   }
 }
