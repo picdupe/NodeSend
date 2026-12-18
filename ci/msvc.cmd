@@ -25,13 +25,14 @@ if not defined RC (
   exit /b 1
 )
 set "RUSTC_LINKER=%NODESEND_VS%\VC\Tools\MSVC\%VCToolsVersion%\bin\Hostx64\x64\link.exe"
-if not exist "%RC%" (
-  echo Windows SDK rc.exe was not found at %RC%. 1>&2
-  exit /b 1
-)
+if not exist "%RC%" goto missing_rc
 if "%~1"=="" (
   echo Usage: scripts\msvc.cmd cargo test --manifest-path src-tauri/Cargo.toml
   exit /b 0
 )
 call %*
 exit /b %errorlevel%
+
+:missing_rc
+echo Windows SDK rc.exe was not found at "%RC%". 1>&2
+exit /b 1
