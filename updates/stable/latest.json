@@ -66,9 +66,9 @@
         "sha256": "cc5752f44cabceba830fe2298ca64e5b6509c3097687f156750e66a4e98a3fb5"
       },
       "universal": {
-        "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138-release.apk",
+        "url": "https://gitcode.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138-universal-release.apk",
         "fallbackUrls": [
-          "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138-release.apk"
+          "https://github.com/picdupe/NodeSend/releases/download/v0.1.9/NodeSend_v0.1.9.138-universal-release.apk"
         ],
         "sha256": "008a887ecdd44021004ca2788904e448ea4295fb363e5fd1dd70d1115163b8fe"
       }
