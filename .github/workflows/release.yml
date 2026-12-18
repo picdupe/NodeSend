@@ -1052,7 +1052,7 @@ jobs:
               "            'armeabi-v7a' { '-armeabi-v7a' }\n"
               "            'x86_64' { '-x86_64' }\n"
               "            'x86' { '-x86' }\n"
-              "            'universal' { '' }\n"
+              "            'universal' { '-universal' }\n"
               '        }\n'
               '        $apkName = if ($fastBuild) { "NodeSend_$($publicVersion)$suffix-debug.apk" } else { "NodeSend_$($publicVersion)$suffix-release.apk" }\n'
               '        $publishedApk = Join-Path $releaseRoot $apkName\n'
@@ -2181,7 +2181,7 @@ jobs:
               '$localVersion = [version][string]$currentVersion.version\n'
               '\n'
               '$assetBuilds = @()\n'
-              "$assetPattern = '^NodeSend_(?:v)?' + [regex]::Escape([string]$currentVersion.version) + '\\.(\\d+)(?:_x64-setup\\.exe(?:\\.sig)?|_x64(?:_(?:zh-CN|zh-TW|en-US|ja-JP))?\\.msi|(?:-(?:arm64-v8a|armeabi-v7a|x86|x86_64))?-release\\.apk)$'\n"
+              "$assetPattern = '^NodeSend_(?:v)?' + [regex]::Escape([string]$currentVersion.version) + '\\.(\\d+)(?:_x64-setup\\.exe(?:\\.sig)?|_x64(?:_(?:zh-CN|zh-TW|en-US|ja-JP))?\\.msi|(?:-(?:arm64-v8a|armeabi-v7a|x86|x86_64|universal))?-release\\.apk)$'\n"
               'foreach ($target in $targets) {\n'
               '    foreach ($asset in @($clients[$target].Release.assets)) {\n'
               '        $assetName = [string]$asset.name\n'
@@ -2290,7 +2290,7 @@ jobs:
               "    $files += @{ Name = $name; Path = Join-Path $directory $name; Kind = 'installer'; Platform = $architecture.Platform }\n"
               '    $files += @{ Name = "$name.sig"; Path = Join-Path $directory "$name.sig"; Kind = \'signature\' }\n'
               '}\n'
-              "foreach ($suffix in @('-armeabi-v7a', '-x86', '-x86_64', '')) {\n"
+              "foreach ($suffix in @('-armeabi-v7a', '-x86', '-x86_64', '-universal')) {\n"
               '    $apkName = "NodeSend_v${publicVersion}${suffix}-release.apk"\n'
               '    $files += @{ Name = $apkName; Path = Join-Path $projectRoot "dist/Android/$apkName"; Kind = \'android\' }\n'
               '}\n'
@@ -2329,6 +2329,24 @@ jobs:
               '        if ($builtVersion.version -cne $version -or [int]$builtVersion.build -ne $build) {\n'
               '            throw "The $platform build does not match $publicVersion. Set the next build number in version.json before tagging."\n'
               '        }\n'
+              '    }\n'
+              '    # Normalize the original universal APK name when resuming an older build.\n'
+              "    $androidInput = Join-Path $projectRoot 'release-input/android'\n"
+              '    $oldApk = "NodeSend_v${publicVersion}-release.apk"\n'
+              '    $newApk = "NodeSend_v${publicVersion}-universal-release.apk"\n'
+              '    $oldPath = Join-Path $androidInput $oldApk\n'
+              '    if (Test-Path -LiteralPath $oldPath -PathType Leaf) {\n'
+              "        $androidMetadata = Join-Path $androidInput 'latest.json'\n"
+              '        $androidData = Get-Content -LiteralPath $androidMetadata -Raw | ConvertFrom-Json -AsHashtable\n'
+              '        $variant = $androidData.android.packages.universal\n'
+              '        if (-not $variant -or -not $variant.url.EndsWith("/$oldApk", [StringComparison]::Ordinal) -or\n'
+              '            $variant.sha256 -cne (Get-FileHash -LiteralPath $oldPath -Algorithm SHA256).Hash.ToLowerInvariant()) {\n'
+              "            throw 'Existing universal APK does not match the update manifest.'\n"
+              '        }\n'
+              '        Rename-Item -LiteralPath $oldPath -NewName $newApk\n'
+              '        $variant.url = $variant.url.Replace("/$oldApk", "/$newApk")\n'
+              '        $variant.fallbackUrls = @($variant.fallbackUrls | ForEach-Object { $_.Replace("/$oldApk", "/$newApk") })\n'
+              '        $androidData | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $androidMetadata -Encoding UTF8\n'
               '    }\n'
               '    foreach ($file in $files) {\n'
               "        $platform = if ($file.Kind -eq 'android') { 'android' } else { 'windows' }\n"
@@ -2476,7 +2494,7 @@ jobs:
               '    $patterns = @(\n'
               "        '^NodeSend_\\d+\\.\\d+\\.\\d+\\.\\d+_(?:x64|x86|arm64)-setup\\.exe(?:\\.sig)?$',\n"
               "        '^NodeSend_\\d+\\.\\d+\\.\\d+\\.\\d+_x64(?:_(zh-CN|zh-TW|en-US|ja-JP))?\\.msi$',\n"
-              "        '^NodeSend_v\\d+\\.\\d+\\.\\d+\\.\\d+(?:-(?:arm64-v8a|armeabi-v7a|x86|x86_64))?-release\\.apk$'\n"
+              "        '^NodeSend_v\\d+\\.\\d+\\.\\d+\\.\\d+(?:-(?:arm64-v8a|armeabi-v7a|x86|x86_64|universal))?-release\\.apk$'\n"
               '    )\n'
               '    return @($Assets | Where-Object {\n'
               '        $assetName = [string]$_.name\n'
@@ -2524,10 +2542,10 @@ jobs:
               '            if ($asset.Count -ne 1 -or [long]$asset[0].size -ne [long]$file.Size) { throw "Uploaded asset verification failed on $($target): $($file.Name)." }\n'
               '        }\n'
               "        if ($target -eq 'github') {\n"
-              '            $oldAssets = Get-ManagedOldAssets $updated.assets $currentNames\n'
+              '            $oldAssets = @(Get-ManagedOldAssets $updated.assets $currentNames | Where-Object name -ne "NodeSend_v${publicVersion}-release.apk")\n'
               '            foreach ($asset in $oldAssets) { $null = Send-JsonRequest $entry.Client \'DELETE\' "$($entry.Base)/releases/assets/$($asset.id)" }\n'
               '        } else {\n'
-              '            $oldAssets = Get-ManagedOldAssets $updated.assets $currentNames\n'
+              '            $oldAssets = @(Get-ManagedOldAssets $updated.assets $currentNames | Where-Object name -ne "NodeSend_v${publicVersion}-release.apk")\n'
               '            foreach ($asset in $oldAssets) {\n'
               '                $deleteUri = "$($entry.Base)/releases/$tag/attach_files/$($asset.id)`?access_token=$($entry.Token)"\n'
               "                $null = Send-JsonRequest $entry.Client 'DELETE' $deleteUri\n"
@@ -2541,6 +2559,17 @@ jobs:
               "if ($LASTEXITCODE -ne 0) { throw 'Could not push the amended release commit to GitHub; release publishing stopped.' }\n"
               "& $git.Source -C $projectRoot -c http.proxy= push gitcode 'HEAD:refs/heads/main'\n"
               "if ($LASTEXITCODE -ne 0) { throw 'Could not push the amended release commit to GitCode; release publishing stopped.' }\n"
+              '    }\n'
+              '    foreach ($target in $targets) {\n'
+              '        $entry = $clients[$target]\n'
+              '        $legacy = @($entry.Release.assets | Where-Object name -ceq "NodeSend_v${publicVersion}-release.apk")\n'
+              '        foreach ($asset in $legacy) {\n'
+              "            if ($target -eq 'github') {\n"
+              '                $null = Send-JsonRequest $entry.Client \'DELETE\' "$($entry.Base)/releases/assets/$($asset.id)"\n'
+              '            } else {\n'
+              '                $null = Send-JsonRequest $entry.Client \'DELETE\' "$($entry.Base)/releases/$tag/attach_files/$($asset.id)`?access_token=$($entry.Token)"\n'
+              '            }\n'
+              '        }\n'
               '    }\n'
               '    Write-Output "Updated existing release $tag on: $($targets -join \', \')"\n'
               "    Write-Output 'Uploaded the Windows installers and Android per-ABI and universal APKs; replaced older matching attachments and synchronized the local release notes.'\n"
