@@ -193,8 +193,17 @@ button.sidebar-backdrop:active{animation:none}
 .update-dialog{width:min(520px,100%);}
 .update-dialog-meta{margin:0 0 18px;color:var(--muted);font-size:12px;}
 .update-dialog-notes{padding:14px 16px;border:1px solid var(--border);border-radius:12px;background:var(--bg);max-height:34vh;overflow:auto;}
-.update-dialog-notes strong{display:block;margin-bottom:8px;font-size:12px;letter-spacing:.6px;}
-.update-dialog-notes p{margin:0;white-space:pre-line;font-size:13px;line-height:1.75;}
+.update-dialog-notes > strong{display:block;margin-bottom:8px;font-size:12px;letter-spacing:.6px;}
+.update-dialog-notes p,.update-dialog-markdown{margin:0;font-size:13px;line-height:1.75;}
+.update-dialog-markdown{overflow-wrap:anywhere;}
+.update-dialog-markdown :is(h1,h2,h3,h4,h5,h6){margin:12px 0 4px;font-size:14px;font-weight:700;}
+.update-dialog-markdown :is(ul,ol){margin:4px 0 10px;padding-inline-start:22px;}
+.update-dialog-markdown ul{list-style:disc;}
+.update-dialog-markdown ol{list-style:decimal;}
+.update-dialog-markdown p+p{margin-top:8px;}
+.update-dialog-markdown>:first-child{margin-top:0;}
+.update-dialog-markdown a{text-decoration:underline;}
+.update-dialog-markdown pre{overflow:auto;}
 .update-dialog-notes .update-dialog-empty{color:var(--muted);}
 .update-dialog .update-download-progress{margin-top:16px;}
 .browser-table th:first-child,.browser-table td:first-child{width:42px;padding-right:0}.browser-table input[type="checkbox"]{width:15px;height:15px;accent-color:var(--primary)}.browser-detail{display:flex;align-items:center;flex-wrap:wrap;gap:10px 16px;border-top:1px solid var(--border);padding:12px 18px;font-size:12px}.browser-detail strong{font-size:13px}.browser-detail span{color:var(--muted)}.browser-detail .mono{overflow-wrap:anywhere}

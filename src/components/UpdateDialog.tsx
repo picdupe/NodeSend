@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import type { UpdateDownloadProgress, UpdateInfo } from '../api/update';
 import {
   downloadAndroidUpdate,
@@ -11,6 +11,8 @@ import { frontendPreview } from '../api/runtime';
 import { displayVersion } from '../utils/version';
 import { useTranslation } from 'react-i18next';
 import { errorText } from '../api/network';
+
+const Markdown = lazy(() => import('react-markdown'));
 
 type Phase = 'prompt' | 'downloading' | 'installing' | 'done' | 'error';
 
@@ -74,7 +76,13 @@ export function UpdateDialog({ update, onClose, onSkip }: {
       <p className="update-dialog-meta">{t('updateDialog.current', { version: displayVersion(update.currentVersion) })} · {update.channel === 'stable' ? t('updateDialog.stable') : t('updateDialog.beta')}</p>
       <div className="update-dialog-notes">
         <strong>{t('updateDialog.notes')}</strong>
-        {update.notes?.trim() ? <p>{update.notes}</p> : <p className="update-dialog-empty">{t('updateDialog.noNotes')}</p>}
+        {update.notes?.trim() ? (
+          <div className="update-dialog-markdown">
+            <Suspense fallback={<p>{update.notes}</p>}>
+              <Markdown skipHtml disallowedElements={['img']}>{update.notes}</Markdown>
+            </Suspense>
+          </div>
+        ) : <p className="update-dialog-empty">{t('updateDialog.noNotes')}</p>}
       </div>
       {phase === 'downloading' && <div className="update-download-progress">
         <div className="update-progress-label"><span>{t('updateDialog.downloadVerify')}</span><span>{percent !== null ? `${percent}%` : `${((progress?.downloadedBytes ?? 0) / 1024 / 1024).toFixed(2)} MB`}</span></div>

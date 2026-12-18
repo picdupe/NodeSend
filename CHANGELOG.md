@@ -1,6 +1,9 @@
 # Changelog
 
 ## [0.1.9] - 2026-12-17
+### Fixed
+- Render Markdown release notes in the in-app update dialog.
+
 ### Improved
 - Reworked direct transfers with in-memory write queues, resumable chunk tracking, and final manifest verification.
 - Tuned transfer concurrency and transport selection for different link speeds.
