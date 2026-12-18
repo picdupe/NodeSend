@@ -66,10 +66,10 @@ jobs:
       - name: Configure release credentials
         shell: pwsh
         env:
-          GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
+          GITHUB_RELEASE_TOKEN: ${{ secrets.NODESEND_RELEASE_TOKEN }}
           GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
         run: |
-          if (-not $env:GITHUB_RELEASE_TOKEN) { throw 'Configure GITHUB_RELEASE_TOKEN with contents and releases write access.' }
+          if (-not $env:GITHUB_RELEASE_TOKEN) { throw 'Configure NODESEND_RELEASE_TOKEN with contents and releases write access.' }
           if (-not $env:GITCODE_TOKEN) { throw 'Configure the GITCODE_TOKEN repository secret before running a release.' }
           if (git config --local --get-all http.https://github.com/.extraheader 2>$null) {
             git config --local --unset-all http.https://github.com/.extraheader
