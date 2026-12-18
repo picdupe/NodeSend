@@ -88,22 +88,11 @@ Function NodeSendDefaultDirectory
   !insertmacro NodeSendReadLocation HKLM
   !insertmacro NodeSendReadLocation HKCU
   SetRegView 64
-  ; Query the root directory itself; NSIS file matching on D:\. can fail.
-  ; Program Files need not exist yet: the installer will create it.
-  System::Call 'kernel32::GetFileAttributesW(w "D:\") i .r5'
-  IntCmp $5 -1 nodesend_registry_program_files
-  IntOp $6 $5 & 0x10
-  IntCmp $6 0 nodesend_registry_program_files
-    StrCpy $INSTDIR "D:\Program Files\NodeSend"
-    Goto nodesend_selected_install_dir
-  nodesend_registry_program_files:
-    ReadRegStr $5 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion" "ProgramFilesDir"
-    ${If} $5 == ""
-      StrCpy $5 "$PROGRAMFILES"
-    ${EndIf}
-    StrCpy $INSTDIR "$5\NodeSend"
-
-  nodesend_selected_install_dir:
+  ReadRegStr $5 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion" "ProgramFilesDir"
+  ${If} $5 == ""
+    StrCpy $5 "$PROGRAMFILES"
+  ${EndIf}
+  StrCpy $INSTDIR "$5\NodeSend"
   ; SetOutPath is called by the generated installer before this hook. Reapply
   ; it after selecting the final directory so payload files follow $INSTDIR.
 FunctionEnd
