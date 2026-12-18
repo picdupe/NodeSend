@@ -1554,6 +1554,7 @@ pub mod local_unix {
         path::PathBuf,
         sync::OnceLock,
     };
+    use tauri::Manager as _;
 
     pub fn socket_path() -> io::Result<PathBuf> {
         let root = dirs::data_dir()

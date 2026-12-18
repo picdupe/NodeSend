@@ -147,6 +147,7 @@ fn start_pending_monitor<R: Runtime>(
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         let mut previous_count = usize::MAX;
+        #[cfg(target_os = "windows")]
         let mut previous_minimized = false;
         let mut previous_flashing = false;
         let mut flash_on = false;
@@ -210,7 +211,10 @@ fn start_pending_monitor<R: Runtime>(
             }
 
             previous_count = count;
-            previous_minimized = minimized;
+            #[cfg(target_os = "windows")]
+            {
+                previous_minimized = minimized;
+            }
         }
     });
 }

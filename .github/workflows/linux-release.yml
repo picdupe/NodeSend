@@ -1,6 +1,7 @@
 name: Publish Linux release assets
 
 'on':
+  workflow_dispatch:
   workflow_call:
     inputs:
       metadata_commit:
@@ -12,13 +13,14 @@ permissions:
 
 jobs:
   build-and-publish:
+    if: ${{ github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - name: Check out the release commit
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.metadata_commit }}
+          ref: ${{ inputs.metadata_commit || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -76,7 +78,12 @@ jobs:
       - name: Build the signed Linux release
         env:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: bash ci/linux.sh stable
+          GH_TOKEN: ${{ secrets.NODESEND_RELEASE_TOKEN }}
+        run: |
+          tag=$(python3 -c 'import json; print("v" + json.load(open("version.json"))["version"])')
+          installer=$(python3 -c 'import json; d=json.load(open("version.json")); print("NodeSend_{}.{}_x64-setup.exe".format(d["version"], d["build"]))')
+          gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx "$installer"
+          bash ci/linux.sh stable
 
       - name: Push the Linux updater manifest
         id: metadata
