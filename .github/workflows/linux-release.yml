@@ -92,9 +92,9 @@ jobs:
           version=$(python3 -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["version"])')
           build=$(python3 -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["build"])')
           tag="v$version"
-          archive="src-tauri/target/release/bundle/appimage/NodeSend_v${version}.${build}_x86_64.AppImage.tar.gz"
-          test -s "$archive"
-          test -s "$archive.sig"
+          appimage="src-tauri/target/release/bundle/appimage/NodeSend_v${version}.${build}_x86_64.AppImage"
+          test -s "$appimage"
+          test -s "$appimage.sig"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add updates/stable/latest.json
@@ -104,19 +104,19 @@ jobs:
           git push origin HEAD:main
           git push gitcode HEAD:main
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          echo "appimage=$appimage" >> "$GITHUB_OUTPUT"
 
       - name: Upload Linux updater assets to GitHub
         env:
           GH_TOKEN: ${{ secrets.NODESEND_RELEASE_TOKEN }}
-        run: gh release upload "${{ steps.metadata.outputs.tag }}" "${{ steps.metadata.outputs.archive }}" "${{ steps.metadata.outputs.archive }}.sig" --clobber
+        run: gh release upload "${{ steps.metadata.outputs.tag }}" "${{ steps.metadata.outputs.appimage }}" "${{ steps.metadata.outputs.appimage }}.sig" --clobber
 
       - name: Upload Linux updater assets to GitCode
         shell: bash
         env:
           GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
           RELEASE_TAG: ${{ steps.metadata.outputs.tag }}
-          ARCHIVE_PATH: ${{ steps.metadata.outputs.archive }}
+          APPIMAGE_PATH: ${{ steps.metadata.outputs.appimage }}
         run: |
           python3 - <<'PY'
           import json
@@ -141,7 +141,7 @@ jobs:
                   return payload
 
           uploaded = []
-          for raw_path in (os.environ["ARCHIVE_PATH"], os.environ["ARCHIVE_PATH"] + ".sig"):
+          for raw_path in (os.environ["APPIMAGE_PATH"], os.environ["APPIMAGE_PATH"] + ".sig"):
               path = Path(raw_path)
               release = request_json(f"{base}/releases/{tag}?{urlencode({'access_token': token})}")
               for asset in release.get("assets", []):

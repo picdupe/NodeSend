@@ -167,6 +167,7 @@ fn start_pending_monitor<R: Runtime>(
             let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
                 continue;
             };
+            #[cfg(target_os = "windows")]
             let minimized = window.is_minimized().unwrap_or(false);
             // 参考微信：只有窗口不在前台（隐藏到托盘、最小化或切到其它应用）时，
             // 托盘图标才闪烁提醒；用户回到窗口后立即恢复常亮图标。

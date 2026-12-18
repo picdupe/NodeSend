@@ -48,40 +48,38 @@ else
   npm exec -- tauri build --bundles appimage
 fi
 
-# The Tauri updater uses the signed AppImage archive (.AppImage.tar.gz), not
-# the directly runnable .AppImage. Add this platform to the same local manifest
-# as Windows so one latest.json can be committed after all platform builds.
+# Tauri v2 signs the runnable AppImage. Add it to the shared updater manifest.
 if [[ "$PROFILE" == "release" ]]; then
   VERSION="$(python3 -c 'import json; d=json.load(open("version.json", encoding="utf-8")); print(d["version"])')"
   BUILD="$(python3 -c 'import json; d=json.load(open("version.json", encoding="utf-8")); print(d["build"])')"
   INTERNAL_VERSION="${VERSION}-build.${BUILD}"
   PUBLIC_VERSION="v${VERSION}.${BUILD}"
   APPIMAGE_DIR="src-tauri/target/release/bundle/appimage"
-  mapfile -t UPDATER_ARCHIVES < <(find "$APPIMAGE_DIR" -maxdepth 1 -type f -name '*.AppImage.tar.gz' -print | sort)
-  if [[ ${#UPDATER_ARCHIVES[@]} -gt 0 ]]; then
-    if [[ ${#UPDATER_ARCHIVES[@]} -ne 1 ]]; then
-      echo "Expected one signed AppImage updater archive, found ${#UPDATER_ARCHIVES[@]}." >&2
+  mapfile -t UPDATER_IMAGES < <(find "$APPIMAGE_DIR" -maxdepth 1 -type f -name '*.AppImage' -print | sort)
+  if [[ ${#UPDATER_IMAGES[@]} -gt 0 ]]; then
+    if [[ ${#UPDATER_IMAGES[@]} -ne 1 ]]; then
+      echo "Expected one signed AppImage, found ${#UPDATER_IMAGES[@]}." >&2
       exit 1
     fi
-    UPDATER_ARCHIVE="${UPDATER_ARCHIVES[0]}"
-    UPDATER_SIGNATURE="${UPDATER_ARCHIVE}.sig"
+    UPDATER_IMAGE="${UPDATER_IMAGES[0]}"
+    UPDATER_SIGNATURE="${UPDATER_IMAGE}.sig"
     if [[ ! -s "$UPDATER_SIGNATURE" ]]; then
       echo "Cannot generate updater manifest: signature is missing or empty: $UPDATER_SIGNATURE" >&2
       exit 1
     fi
-    ARCHIVE_NAME="NodeSend_${PUBLIC_VERSION}_x86_64.AppImage.tar.gz"
-    if [[ "$UPDATER_ARCHIVE" != "$APPIMAGE_DIR/$ARCHIVE_NAME" ]]; then
-      mv -f -- "$UPDATER_ARCHIVE" "$APPIMAGE_DIR/$ARCHIVE_NAME"
-      mv -f -- "$UPDATER_SIGNATURE" "$APPIMAGE_DIR/$ARCHIVE_NAME.sig"
+    IMAGE_NAME="NodeSend_${PUBLIC_VERSION}_x86_64.AppImage"
+    if [[ "$UPDATER_IMAGE" != "$APPIMAGE_DIR/$IMAGE_NAME" ]]; then
+      mv -f -- "$UPDATER_IMAGE" "$APPIMAGE_DIR/$IMAGE_NAME"
+      mv -f -- "$UPDATER_SIGNATURE" "$APPIMAGE_DIR/$IMAGE_NAME.sig"
     fi
     DOWNLOAD_BASE="${NODESEND_UPDATE_DOWNLOAD_BASE_URL:-https://gitcode.com/picdupe/NodeSend/releases/download/v${VERSION}}"
     DOWNLOAD_BASE="${DOWNLOAD_BASE%/}"
     export NODESEND_MANIFEST_VERSION="$INTERNAL_VERSION"
     export NODESEND_MANIFEST_PUBLIC_VERSION="$PUBLIC_VERSION"
     export NODESEND_MANIFEST_PLATFORM="linux-x86_64"
-    export NODESEND_MANIFEST_SIGNATURE="$(cat "$APPIMAGE_DIR/$ARCHIVE_NAME.sig")"
-    export NODESEND_MANIFEST_URL="${DOWNLOAD_BASE}/${ARCHIVE_NAME}"
-    export NODESEND_MANIFEST_FALLBACK_URL="${NODESEND_GITHUB_UPDATE_DOWNLOAD_BASE_URL:-https://github.com/picdupe/NodeSend/releases/download/v${VERSION}}/${ARCHIVE_NAME}"
+    export NODESEND_MANIFEST_SIGNATURE="$(cat "$APPIMAGE_DIR/$IMAGE_NAME.sig")"
+    export NODESEND_MANIFEST_URL="${DOWNLOAD_BASE}/${IMAGE_NAME}"
+    export NODESEND_MANIFEST_FALLBACK_URL="${NODESEND_GITHUB_UPDATE_DOWNLOAD_BASE_URL:-https://github.com/picdupe/NodeSend/releases/download/v${VERSION}}/${IMAGE_NAME}"
     export NODESEND_MANIFEST_PATH="$ROOT/updates/$CHANNEL/latest.json"
     python3 - <<'PY'
 import json
@@ -132,7 +130,8 @@ print(f"Updater manifest generated: {path}")
 print(f"Linux updater download URL: {os.environ['NODESEND_MANIFEST_URL']}")
 PY
   else
-    echo "Updater manifest skipped: no AppImage updater archive was produced in $APPIMAGE_DIR."
+    echo "No AppImage was produced in $APPIMAGE_DIR." >&2
+    exit 1
   fi
 fi
 
