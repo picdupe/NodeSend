@@ -596,6 +596,14 @@ fn windows_device_name() -> Option<String> {
         .filter(|name| !name.trim().is_empty())
 }
 
+#[cfg(target_os = "linux")]
+fn linux_device_name() -> Option<String> {
+    // Desktop launchers need not export HOSTNAME. Read the kernel hostname.
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 pub fn display_name(app: &AppService) -> String {
     app.get_setting("display_name")
         .ok()
@@ -604,6 +612,10 @@ pub fn display_name(app: &AppService) -> String {
         .unwrap_or_else(|| {
             #[cfg(target_os = "windows")]
             if let Some(name) = windows_device_name() {
+                return name;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(name) = linux_device_name() {
                 return name;
             }
             #[cfg(target_os = "android")]

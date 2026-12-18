@@ -2494,7 +2494,10 @@ jobs:
               '    $patterns = @(\n'
               "        '^NodeSend_\\d+\\.\\d+\\.\\d+\\.\\d+_(?:x64|x86|arm64)-setup\\.exe(?:\\.sig)?$',\n"
               "        '^NodeSend_\\d+\\.\\d+\\.\\d+\\.\\d+_x64(?:_(zh-CN|zh-TW|en-US|ja-JP))?\\.msi$',\n"
-              "        '^NodeSend_v\\d+\\.\\d+\\.\\d+\\.\\d+(?:-(?:arm64-v8a|armeabi-v7a|x86|x86_64|universal))?-release\\.apk$'\n"
+              "        '^NodeSend_v\\d+\\.\\d+\\.\\d+\\.\\d+(?:-(?:arm64-v8a|armeabi-v7a|x86|x86_64|universal))?-release\\.apk$',\n"
+              "        '^NodeSend_v\\d+\\.\\d+\\.\\d+\\.\\d+_x86_64\\.AppImage(?:\\.sig)?$',\n"
+              "        '^NodeSend_\\d+\\.\\d+\\.\\d+\\.\\d+_(?:amd64\\.deb|x86_64\\.(?:flatpak|rpm))$',\n"
+              "        '^nodesend-\\d+\\.\\d+\\.\\d+-\\d+-x86_64\\.pkg\\.tar\\.zst$'\n"
               '    )\n'
               '    return @($Assets | Where-Object {\n'
               '        $assetName = [string]$_.name\n'
