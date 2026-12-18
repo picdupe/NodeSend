@@ -2,6 +2,11 @@ name: Release NodeSend
 
 'on':
   workflow_dispatch:
+    inputs:
+      artifact_run_id:
+        description: Existing release build run ID to resume publishing
+        type: string
+        required: false
   push:
     tags:
       - 'v*'
@@ -1322,7 +1327,7 @@ jobs:
 
   linux:
     name: Linux
-    if: ${{ (github.event_name == 'push' && !github.event.deleted) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'push' && !github.event.deleted) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.artifact_run_id) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -1827,8 +1832,11 @@ jobs:
           git push gitcode HEAD:main
 
   publish:
-    if: github.event_name == 'push'
+    if: ${{ always() && !cancelled() && ((github.event_name == 'push' && needs.windows.result == 'success' && needs.android.result == 'success' && needs.linux.result == 'success') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.artifact_run_id != '')) }}
     needs: [windows, android, linux]
+    permissions:
+      contents: write
+      actions: read
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v7
@@ -2014,22 +2022,42 @@ jobs:
               '}\n'
               '\n'
               'function Send-JsonRequest($Client, [string]$Method, [string]$Uri, $Body = $null, [switch]$AllowNotFound) {\n'
-              '    $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($Method), $Uri)\n'
-              '    if ($null -ne $Body) {\n'
-              '        $json = $Body | ConvertTo-Json -Depth 20 -Compress\n'
-              "        $request.Content = [System.Net.Http.StringContent]::new($json, [System.Text.Encoding]::UTF8, 'application/json')\n"
-              '    }\n'
-              '    try {\n'
-              '        $response = $Client.SendAsync($request).GetAwaiter().GetResult()\n'
-              '        if (-not $response.IsSuccessStatusCode) {\n'
-              '            if ($AllowNotFound -and [int]$response.StatusCode -eq 404) { return $null }\n'
-              '            $details = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()\n'
-              '            if ($details.Length -gt 1200) { $details = $details.Substring(0, 1200) }\n'
-              '            throw "Release API request failed: $Method $($request.RequestUri.Host) ($([int]$response.StatusCode)): $details"\n'
+              "    if (([uri]$Uri).Host -eq 'api.gitcode.com') {\n"
+              "        # Keep this job below GitCode's 25 requests per minute per account.\n"
+              '        if ($script:lastGitCodeRequest) {\n'
+              '            $delay = 2500 - ([DateTime]::UtcNow - $script:lastGitCodeRequest).TotalMilliseconds\n'
+              '            if ($delay -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Ceiling($delay)) }\n'
               '        }\n'
-              '        $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()\n'
-              '        if ($text) { return ($text | ConvertFrom-Json) }\n'
-              '    } finally { $request.Dispose() }\n'
+              '        $script:lastGitCodeRequest = [DateTime]::UtcNow\n'
+              '    }\n'
+              '    for ($attempt = 1; $attempt -le 5; $attempt++) {\n'
+              '        $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($Method), $Uri)\n'
+              '        if ($null -ne $Body) {\n'
+              '            $json = $Body | ConvertTo-Json -Depth 20 -Compress\n'
+              "            $request.Content = [System.Net.Http.StringContent]::new($json, [System.Text.Encoding]::UTF8, 'application/json')\n"
+              '        }\n'
+              '        try {\n'
+              '            $response = $Client.SendAsync($request).GetAwaiter().GetResult()\n'
+              '            if ([int]$response.StatusCode -eq 429 -and $attempt -lt 5) {\n'
+              '                $retry = $response.Headers.RetryAfter\n'
+              '                $seconds = 65\n'
+              '                if ($retry -and $retry.Delta) { $seconds = [Math]::Max($seconds, [Math]::Ceiling($retry.Delta.TotalSeconds)) }\n'
+              '                if ($retry -and $retry.Date) { $seconds = [Math]::Max($seconds, [Math]::Ceiling(($retry.Date - [DateTimeOffset]::UtcNow).TotalSeconds)) }\n'
+              '                $response.Dispose()\n'
+              '                Write-Output "GitCode API rate limit reached; waiting $seconds seconds." | Out-Host\n'
+              '                Start-Sleep -Seconds $seconds\n'
+              '                continue\n'
+              '            }\n'
+              '            if (-not $response.IsSuccessStatusCode) {\n'
+              '                if ($AllowNotFound -and [int]$response.StatusCode -eq 404) { return $null }\n'
+              '                $details = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()\n'
+              '                if ($details.Length -gt 1200) { $details = $details.Substring(0, 1200) }\n'
+              '                throw "Release API request failed: $Method $($request.RequestUri.Host) ($([int]$response.StatusCode)): $details"\n'
+              '            }\n'
+              '            $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()\n'
+              '            if ($text) { return ($text | ConvertFrom-Json) }\n'
+              '        } finally { $request.Dispose() }\n'
+              '    }\n'
               '}\n'
               '\n'
               'function Get-PlainNote([string]$Line) {\n'
@@ -2071,7 +2099,7 @@ jobs:
               '}\n'
               '\n'
               '$tag = "v$($currentVersion.version)"\n'
-              'if ($env:GITHUB_REF -cne "refs/tags/$tag") {\n'
+              'if (-not $env:NODESEND_RESUME_RUN -and $env:GITHUB_REF -cne "refs/tags/$tag") {\n'
               '    throw "The pushed tag must match version.json: $tag."\n'
               '}\n'
               '$releaseName = "NodeSend $tag"\n'
@@ -2205,7 +2233,9 @@ jobs:
               '    throw "Remote release $latestTagForVersion is newer than local version $($currentVersion.version). Update version.json before publishing."\n'
               '}\n'
               '\n'
-              'if ($partialCurrentRelease) {\n'
+              'if ($env:NODESEND_RESUME_RUN -or ($null -ne $publishedBuild -and [int]$currentVersion.build -eq $publishedBuild)) {\n'
+              '    & $python.Source $versionScript sync\n'
+              '} elseif ($partialCurrentRelease) {\n'
               '    & $python.Source $versionScript sync\n'
               '} elseif ($remoteVersion -and $remoteVersion -eq $localVersion) {\n'
               '    if ($null -ne $resumeBuild) {\n'
@@ -2264,7 +2294,7 @@ jobs:
               '    $apkName = "NodeSend_v${publicVersion}${suffix}-release.apk"\n'
               '    $files += @{ Name = $apkName; Path = Join-Path $projectRoot "dist/Android/$apkName"; Kind = \'android\' }\n'
               '}\n'
-              'if ($partialCurrentRelease) {\n'
+              'if ($partialCurrentRelease -and -not $env:NODESEND_RESUME_RUN) {\n'
               '    $missingArtifacts = @($files | Where-Object { -not (Test-Path -LiteralPath $_.Path -PathType Leaf) })\n'
               '    if ($missingArtifacts.Count -gt 0) {\n'
               '        throw "A partial $tag release already exists, but prepared artifacts are missing. Refusing to rebuild under an existing tag: $($missingArtifacts.Name -join \', \')."\n'
@@ -2313,13 +2343,13 @@ jobs:
               '    $merged.android = $android.android\n'
               "    $merged.platforms['linux-x86_64'] = $linux.platforms['linux-x86_64']\n"
               "    $linuxPackage = $merged.platforms['linux-x86_64']\n"
-              "    $imageName = \"NodeSend_v${publicVersion}_x86_64.AppImage\"\n"
-              "    $imagePath = Join-Path $projectRoot \"release-input/linux/$imageName\"\n"
-              "    if (-not (Test-Path -LiteralPath $imagePath -PathType Leaf) -or\n"
-              "        -not $linuxPackage -or -not $linuxPackage.url.EndsWith($imageName, [StringComparison]::Ordinal) -or\n"
-              "        $linuxPackage.signature -cne (Get-Content -LiteralPath \"$imagePath.sig\" -Raw).Trim()) {\n"
+              '    $imageName = "NodeSend_v${publicVersion}_x86_64.AppImage"\n'
+              '    $imagePath = Join-Path $projectRoot "release-input/linux/$imageName"\n'
+              '    if (-not (Test-Path -LiteralPath $imagePath -PathType Leaf) -or\n'
+              '        -not $linuxPackage -or -not $linuxPackage.url.EndsWith($imageName, [StringComparison]::Ordinal) -or\n'
+              '        $linuxPackage.signature -cne (Get-Content -LiteralPath "$imagePath.sig" -Raw).Trim()) {\n'
               "        throw 'Linux updater metadata does not match the signed AppImage.'\n"
-              "    }\n"
+              '    }\n'
               "    foreach ($asset in Get-ChildItem 'release-input/linux' -File) {\n"
               "        if ($asset.Name -notin @('version.json', 'latest.json')) {\n"
               "            $files += @{ Name = $asset.Name; Path = $asset.FullName; Kind = 'linux' }\n"
@@ -2383,9 +2413,10 @@ jobs:
               '$unexpectedStagedFiles = @($stagedFiles | Where-Object { $_ -notin $releaseCommitFiles })\n'
               'if ($unexpectedStagedFiles.Count -gt 0) { throw "Unexpected staged files: $($unexpectedStagedFiles -join \', \')" }\n'
               '& $git.Source -C $projectRoot diff --cached --quiet\n'
-              "if ($LASTEXITCODE -eq 0) { throw 'No release metadata changes were staged.' }\n"
+              'if ($LASTEXITCODE -ne 0) {\n'
               '& $git.Source -C $projectRoot commit -m "chore(release): update metadata for $tag"\n'
               "if ($LASTEXITCODE -ne 0) { throw 'Could not commit the updater manifest and version metadata.' }\n"
+              '}\n'
               '\n'
               '\n'
               '}\n'
@@ -2458,17 +2489,18 @@ jobs:
               '$currentNames = @($files | ForEach-Object Name)\n'
               'try {\n'
               '    foreach ($target in $targets) {\n'
-              '        $release = $clients[$target].Release\n'
-              '        foreach ($file in $files) {\n'
-              '            if (@($release.assets | Where-Object name -eq $file.Name).Count -gt 0) {\n'
-              '                throw "Target attachment already exists on $($target): $($file.Name). Increase the build number before publishing another build."\n'
-              '            }\n'
-              '        }\n'
-              '    }\n'
-              '\n'
-              '    foreach ($target in $targets) {\n'
               '        $entry = $clients[$target]\n'
               '        foreach ($file in $files) {\n'
+              '            $existing = @($entry.Release.assets | Where-Object name -ceq $file.Name)\n'
+              '            if ($existing.Count) {\n'
+              '                $digest = "sha256:$($file.Sha256)"\n'
+              '                if ($existing.Count -ne 1 -or [long]$existing[0].size -ne $file.Size -or\n'
+              '                    $existing[0].digest -cne $digest) {\n'
+              '                    throw "Existing attachment differs on ${target}: $($file.Name)."\n'
+              '                }\n'
+              '                Write-Output "Reusing verified $target attachment: $($file.Name)"\n'
+              '                continue\n'
+              '            }\n'
               "            if ($target -eq 'github') {\n"
               "                $uploadBase = ([string]$entry.Release.upload_url) -replace '\\{\\?name,label\\}$', ''\n"
               "                $uploadUri = $uploadBase + '?name=' + [uri]::EscapeDataString($file.Name)\n"
@@ -2494,14 +2526,12 @@ jobs:
               "        if ($target -eq 'github') {\n"
               '            $oldAssets = Get-ManagedOldAssets $updated.assets $currentNames\n'
               '            foreach ($asset in $oldAssets) { $null = Send-JsonRequest $entry.Client \'DELETE\' "$($entry.Base)/releases/assets/$($asset.id)" }\n'
-              '            $null = Send-JsonRequest $entry.Client \'PATCH\' "$($entry.Base)/releases/$($updated.id)" @{ name = $releaseName; body = $notes }\n'
               '        } else {\n'
               '            $oldAssets = Get-ManagedOldAssets $updated.assets $currentNames\n'
               '            foreach ($asset in $oldAssets) {\n'
               '                $deleteUri = "$($entry.Base)/releases/$tag/attach_files/$($asset.id)`?access_token=$($entry.Token)"\n'
               "                $null = Send-JsonRequest $entry.Client 'DELETE' $deleteUri\n"
               '            }\n'
-              '            $null = Send-JsonRequest $entry.Client \'PATCH\' "$($entry.Base)/releases/$tag`?access_token=$($entry.Token)" @{ name = $releaseName; body = $notes }\n'
               '        }\n'
               '    }\n'
               '\n'
@@ -2543,18 +2573,25 @@ jobs:
 
       - uses: actions/download-artifact@v7
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.artifact_run_id || github.run_id }}
           name: release-windows
           path: release-input/windows
       - uses: actions/download-artifact@v7
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.artifact_run_id || github.run_id }}
           name: release-android
           path: release-input/android
       - uses: actions/download-artifact@v7
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.artifact_run_id || github.run_id }}
           name: release-linux
           path: release-input/linux
       - name: Publish all release packages
         shell: pwsh
         env:
           GIT_TERMINAL_PROMPT: '0'
+          NODESEND_RESUME_RUN: ${{ inputs.artifact_run_id }}
         run: ./.release-tools/release.ps1
