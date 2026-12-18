@@ -415,16 +415,13 @@ fn pick_windows() -> Result<Option<String>, String> {
                 color: COLORREF(0),
                 include_layered: false,
             };
-            SetWindowLongPtrW(
-                hwnd,
-                GWLP_USERDATA,
-                &mut selection as *mut Selection as isize,
-            );
-            SetWindowLongPtrW(
-                preview,
-                GWLP_USERDATA,
-                &mut selection as *mut Selection as isize,
-            );
+            // On 32-bit Windows the binding aliases SetWindowLongW (i32).
+            #[cfg(target_pointer_width = "32")]
+            let user_data = &mut selection as *mut Selection as i32;
+            #[cfg(target_pointer_width = "64")]
+            let user_data = &mut selection as *mut Selection as isize;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, user_data);
+            SetWindowLongPtrW(preview, GWLP_USERDATA, user_data);
             if let Err(error) = SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA) {
                 let _ = DestroyWindow(hwnd);
                 return Err(error);

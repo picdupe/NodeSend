@@ -14,11 +14,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  desktop-mobile:
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [windows, android]
+  windows:
+    name: Windows
     if: ${{ github.event_name == 'push' && !github.event.deleted }}
     runs-on: windows-2022
     timeout-minutes: 180
@@ -40,12 +37,6 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-
-      - name: Set up Java
-        uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: '21'
 
       - name: Prepare embedded build tools
         shell: python
@@ -628,6 +619,198 @@ jobs:
               '$database.Commit()\n'
           )
           (tools / 'msi-language-ui.ps1').write_bytes(source.encode('utf-8-sig'))
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install additional Windows Rust targets
+        run: rustup target add i686-pc-windows-msvc aarch64-pc-windows-msvc
+
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Configure release signing keys
+        shell: pwsh
+        env:
+          BUILD_PLATFORM: windows
+          TAURI_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.NODESEND_ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.NODESEND_ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.NODESEND_ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.NODESEND_ANDROID_KEY_PASSWORD }}
+        run: |
+          if ($env:BUILD_PLATFORM -eq 'windows' -and -not $env:TAURI_SIGNING_KEY) { throw 'Configure TAURI_SIGNING_PRIVATE_KEY in repository secrets.' }
+          if ($env:BUILD_PLATFORM -eq 'android' -and -not $env:ANDROID_KEYSTORE_BASE64) { throw 'Configure NODESEND_ANDROID_KEYSTORE_BASE64 in repository secrets.' }
+          New-Item -ItemType Directory -Force signing | Out-Null
+          $updaterKeyPath = Join-Path (Get-Location) 'signing/nodesend-updater.key'
+          [IO.File]::WriteAllText($updaterKeyPath, $env:TAURI_SIGNING_KEY, [Text.UTF8Encoding]::new($false))
+          "TAURI_SIGNING_PRIVATE_KEY=$updaterKeyPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$env:TAURI_SIGNING_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $keystorePath = Join-Path (Get-Location) 'signing/nodesend-upload.keystore'
+          [IO.File]::WriteAllBytes($keystorePath, [Convert]::FromBase64String($env:ANDROID_KEYSTORE_BASE64))
+          "NODESEND_KEYSTORE=$keystorePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NODESEND_KEY_ALIAS=$env:ANDROID_KEY_ALIAS" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NODESEND_STORE_PASSWORD=$env:ANDROID_STORE_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NODESEND_KEY_PASSWORD=$env:ANDROID_KEY_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build release packages
+        shell: pwsh
+        env:
+          BUILD_PLATFORM: windows
+        run: |
+          if ($env:BUILD_PLATFORM -eq 'windows') {
+            & ./.release-tools/windows.ps1
+            foreach ($architecture in @('x86', 'arm64')) {
+              pwsh -NoProfile -File ./.release-tools/windows.ps1 -Architecture $architecture -Bundle nsis
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            }
+            $packages = Get-ChildItem src-tauri/target -Recurse -File |
+              Where-Object { $_.Directory.Name -in @('nsis', 'msi') -and $_.Directory.Parent.Name -eq 'bundle' -and $_.Name -like 'NodeSend_*' }
+          } else {
+            pwsh -NoProfile -File ./.release-tools/android.ps1 -Channel stable
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $packages = Get-ChildItem dist/Android -Filter '*.apk' -File
+          }
+          if (-not $packages) { throw 'No release packages produced.' }
+          New-Item -ItemType Directory release-output | Out-Null
+          $packages | Copy-Item -Destination release-output
+          Copy-Item version.json,updates/stable/latest.json release-output
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-output/*
+          if-no-files-found: error
+
+  android:
+    name: Android
+    if: ${{ github.event_name == 'push' && !github.event.deleted }}
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Prepare embedded build tools
+        shell: python
+        run: |
+          from pathlib import Path
+          tools = Path(".release-tools")
+          tools.mkdir()
+          source = (
+              '#!/usr/bin/env python3\n'
+              '"""Synchronize NodeSend version metadata or manually increment its build number."""\n'
+              '\n'
+              'from __future__ import annotations\n'
+              '\n'
+              'import argparse\n'
+              'import json\n'
+              'import re\n'
+              'from pathlib import Path\n'
+              '\n'
+              '\n'
+              'ROOT = Path(__file__).resolve().parent.parent\n'
+              'VERSION_FILE = ROOT / "version.json"\n'
+              '\n'
+              '\n'
+              'def read_version() -> tuple[str, int, str, int]:\n'
+              '    data = json.loads(VERSION_FILE.read_text(encoding="utf-8"))\n'
+              '    version = data.get("version")\n'
+              '    build = data.get("build")\n'
+              '    if not isinstance(version, str) or not re.fullmatch(r"\\d+\\.\\d+\\.\\d+", version):\n'
+              '        raise SystemExit(\'version.json: "version" must use MAJOR.MINOR.PATCH, e.g. "3.4.8".\')\n'
+              '    if isinstance(build, bool) or not isinstance(build, int) or not 1 <= build <= 999:\n'
+              '        raise SystemExit(\'version.json: "build" must be an integer from 1 to 999.\')\n'
+              '    major, minor, patch = (int(part) for part in version.split("."))\n'
+              '    if major > 20 or minor > 99 or patch > 99:\n'
+              '        raise SystemExit("Version must fit the Android versionCode scheme (major <= 20, minor/patch <= 99).")\n'
+              '    semver = f"{version}-build.{build}"\n'
+              '    android_code = major * 100_000_000 + minor * 1_000_000 + patch * 10_000 + build\n'
+              '    return version, build, semver, android_code\n'
+              '\n'
+              '\n'
+              'def replace_one(path: Path, pattern: str, replacement: str, description: str) -> None:\n'
+              '    content = path.read_text(encoding="utf-8")\n'
+              '    updated, count = re.subn(pattern, replacement, content, count=1, flags=re.MULTILINE)\n'
+              '    if count != 1:\n'
+              '        raise SystemExit(f"Could not update {description} in {path.relative_to(ROOT)} (matches: {count}).")\n'
+              '    if updated != content:\n'
+              '        path.write_text(updated, encoding="utf-8", newline="")\n'
+              '\n'
+              '\n'
+              'def sync() -> None:\n'
+              '    version, build, semver, android_code = read_version()\n'
+              "    # Android's user-visible version must match the Windows release label and\n"
+              '    # must not expose the internal SemVer build prerelease suffix.\n'
+              '    label = f"{version}.{build}"\n'
+              '\n'
+              '    replace_one(ROOT / "package.json", r\'("version"\\s*:\\s*")[^"]+("\\s*,)\', rf\'\\g<1>{semver}\\2\', "package.json version")\n'
+              '    replace_one(ROOT / "package-lock.json", r\'("name": "nodesend",\\s*"version": ")[^"]+\', rf\'\\g<1>{semver}\', "package-lock root version")\n'
+              '    replace_one(ROOT / "package-lock.json", r\'("": \\{\\s*"name": "nodesend",\\s*"version": ")[^"]+\', rf\'\\g<1>{semver}\', "package-lock package version")\n'
+              '    replace_one(ROOT / "src-tauri/tauri.conf.json", r\'("version"\\s*:\\s*")[^"]+("\\s*,)\', rf\'\\g<1>{semver}\\2\', "Tauri version")\n'
+              '    replace_one(\n'
+              '        ROOT / "src-tauri/tauri.conf.json",\n'
+              '        r\'("wix"\\s*:\\s*\\{\\s*"version"\\s*:\\s*")[^"]+(")\',\n'
+              "        rf'\\g<1>{version}.{build}\\2',\n"
+              '        "MSI version",\n'
+              '    )\n'
+              '    replace_one(ROOT / "src-tauri/installer/nsis-hooks.nsh", r\'(?m)^!define NODESEND_PUBLIC_VERSION "[^"]+"$\', f\'!define NODESEND_PUBLIC_VERSION "{label}"\', "NSIS display version")\n'
+              '    replace_one(ROOT / "src-tauri/Cargo.toml", r\'(?m)^(version\\s*=\\s*")[^"]+(")\', rf\'\\g<1>{semver}\\2\', "Cargo package version")\n'
+              '    replace_one(ROOT / "src-tauri/Cargo.lock", r\'(?m)(^name = "nodesend"\\s+version = ")[^"]+(\\")\', rf\'\\g<1>{semver}\\2\', "Cargo lock package version")\n'
+              '    # Gradle reads version.json. A clean checkout has no Tauri-generated properties.\n'
+              '    android_properties = ROOT / "src-tauri/gen/android/app/tauri.properties"\n'
+              '    if android_properties.is_file():\n'
+              '        replace_one(android_properties, r\'(?m)^tauri\\.android\\.versionName=.*$\', f"tauri.android.versionName={label}", "Android version name")\n'
+              '        replace_one(android_properties, r\'(?m)^tauri\\.android\\.versionCode=.*$\', f"tauri.android.versionCode={android_code}", "Android version code")\n'
+              '    print(f"NodeSend version synchronized: {label} (internal: {semver}; Android versionCode: {android_code})")\n'
+              '\n'
+              '\n'
+              'def increment() -> None:\n'
+              '    data = json.loads(VERSION_FILE.read_text(encoding="utf-8"))\n'
+              '    _, build, _, _ = read_version()\n'
+              '    if build >= 999:\n'
+              '        raise SystemExit("Build number reached 999. Set a new product version and reset build to 1 in version.json.")\n'
+              '    data["build"] = build + 1\n'
+              '    VERSION_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8", newline="")\n'
+              '    sync()\n'
+              '\n'
+              '\n'
+              'def main() -> None:\n'
+              '    parser = argparse.ArgumentParser(description=__doc__)\n'
+              '    parser.add_argument("action", choices=("sync", "increment"), help="sync metadata or manually increment the build number")\n'
+              '    args = parser.parse_args()\n'
+              '    if args.action == "sync":\n'
+              '        sync()\n'
+              '    else:\n'
+              '        increment()\n'
+              '\n'
+              '\n'
+              'if __name__ == "__main__":\n'
+              '    main()\n'
+          )
+          (tools / 'version.py').write_bytes(source.encode('utf-8'))
           source = (
               'param(\n'
               '    [switch]$Check,\n'
@@ -1073,9 +1256,6 @@ jobs:
           rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
           cargo install cargo-ndk --locked
 
-      - name: Install additional Windows Rust targets
-        run: rustup target add i686-pc-windows-msvc aarch64-pc-windows-msvc
-
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
@@ -1089,7 +1269,7 @@ jobs:
       - name: Configure release signing keys
         shell: pwsh
         env:
-          BUILD_PLATFORM: ${{ matrix.platform }}
+          BUILD_PLATFORM: android
           TAURI_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.NODESEND_ANDROID_KEYSTORE_BASE64 }}
@@ -1114,7 +1294,7 @@ jobs:
       - name: Build release packages
         shell: pwsh
         env:
-          BUILD_PLATFORM: ${{ matrix.platform }}
+          BUILD_PLATFORM: android
         run: |
           if ($env:BUILD_PLATFORM -eq 'windows') {
             & ./.release-tools/windows.ps1
@@ -1136,11 +1316,12 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.platform }}
+          name: release-android
           path: release-output/*
           if-no-files-found: error
 
   linux:
+    name: Linux
     if: ${{ (github.event_name == 'push' && !github.event.deleted) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -1412,7 +1593,8 @@ jobs:
               '#!/usr/bin/env bash\n'
               'set -euo pipefail\n'
               '\n'
-              'deb=$(realpath "$1")\n'
+              'binary=$(realpath "$1")\n'
+              'test -x "$binary"\n'
               'output=$(realpath "$2")\n'
               'version=$3\n'
               'build=$4\n'
@@ -1430,18 +1612,30 @@ jobs:
               "depends=('gtk3' 'webkit2gtk-4.1' 'libayatana-appindicator' 'openssl')\n"
               "options=('!strip')\n"
               'package() {\n'
-              '    bsdtar -xf "\\$startdir/data.tar.gz" -C "\\$pkgdir"\n'
+              '    install -Dm755 "\\$startdir/nodesend" "\\$pkgdir/usr/bin/nodesend"\n'
+              '    install -Dm644 "\\$startdir/nodesend.desktop" "\\$pkgdir/usr/share/applications/nodesend.desktop"\n'
+              '    install -Dm644 "\\$startdir/nodesend.png" "\\$pkgdir/usr/share/icons/hicolor/128x128/apps/nodesend.png"\n'
               '    install -Dm644 "\\$startdir/LICENSE" "\\$pkgdir/usr/share/licenses/nodesend/LICENSE"\n'
               '}\n'
               'EOF\n'
-              '# Normalize the Debian payload so makepkg can unpack it regardless of compression.\n'
-              'dpkg-deb -x "$deb" "$work/payload"\n'
-              'tar -C "$work/payload" -czf "$work/data.tar.gz" .\n'
+              'install -m755 "$binary" "$work/nodesend"\n'
+              'cp src-tauri/icons/128x128.png "$work/nodesend.png"\n'
+              'cat > "$work/nodesend.desktop" <<\'EOF\'\n'
+              '[Desktop Entry]\n'
+              'Type=Application\n'
+              'Name=NodeSend\n'
+              'Comment=File transfer and sharing\n'
+              'Exec=nodesend\n'
+              'Icon=nodesend\n'
+              'Terminal=false\n'
+              'Categories=Network;\n'
+              'MimeType=x-scheme-handler/ns;\n'
+              'EOF\n'
               'cp LICENSE "$work/LICENSE"\n'
               'docker run --rm -v "$work:/package" archlinux:base-devel bash -euc \'\n'
               '  useradd -m builder\n'
-              '  cp /package/{PKGBUILD,data.tar.gz,LICENSE} /home/builder/\n'
-              '  chown builder:builder /home/builder/{PKGBUILD,data.tar.gz,LICENSE}\n'
+              '  cp /package/{PKGBUILD,nodesend,nodesend.desktop,nodesend.png,LICENSE} /home/builder/\n'
+              '  chown builder:builder /home/builder/{PKGBUILD,nodesend,nodesend.desktop,nodesend.png,LICENSE}\n'
               '  cd /home/builder\n'
               '  runuser -u builder -- makepkg --nodeps --noconfirm\n'
               '  pacman -Qip ./*.pkg.tar.zst\n'
@@ -1455,15 +1649,11 @@ jobs:
               'flatpak install --user --noninteractive flathub "org.gnome.Platform//$runtime" "org.gnome.Sdk//$runtime"\n'
               'flatpak build-init "$work/flatpak" "$id" org.gnome.Sdk org.gnome.Platform "$runtime"\n'
               'app="$work/flatpak/files"\n'
-              'cp -a "$work/payload/usr/." "$app/"\n'
-              'desktop=$(find "$app/share/applications" -maxdepth 1 -name \'*.desktop\' -print -quit)\n'
-              'sed -i "s/^Icon=.*/Icon=$id/" "$desktop"\n'
-              'if [[ "$desktop" != "$app/share/applications/$id.desktop" ]]; then\n'
-              '  mv "$desktop" "$app/share/applications/$id.desktop"\n'
-              'fi\n'
-              "while IFS= read -r -d '' icon; do\n"
-              '  mv "$icon" "$(dirname "$icon")/$id.png"\n'
-              'done < <(find "$app/share/icons" -type f -iname \'nodesend.png\' ! -name "$id.png" -print0)\n'
+              'install -Dm755 "$work/nodesend" "$app/bin/nodesend"\n'
+              'sed "s/^Icon=nodesend$/Icon=$id/" "$work/nodesend.desktop" > "$work/$id.desktop"\n'
+              'install -Dm644 "$work/$id.desktop" "$app/share/applications/$id.desktop"\n'
+              'install -Dm644 "$work/nodesend.png" "$app/share/icons/hicolor/128x128/apps/$id.png"\n'
+              'install -Dm644 LICENSE "$app/share/licenses/$id/LICENSE"\n'
               'flatpak build-finish --command=nodesend --share=network --share=ipc \\\n'
               '  --socket=wayland --socket=fallback-x11 --device=dri --filesystem=home "$work/flatpak"\n'
               'flatpak build-export "$work/repo" "$work/flatpak" stable\n'
@@ -1550,7 +1740,7 @@ jobs:
           cp -- "$appimage" "$appimage.sig" dist/linux-release/
           cp -- "${debs[0]}" "dist/linux-release/NodeSend_${version}.${build}_amd64.deb"
           cp -- "${rpms[0]}" "dist/linux-release/NodeSend_${version}.${build}_x86_64.rpm"
-          bash .release-tools/package-linux-extras.sh "${debs[0]}" dist/linux-release "$version" "$build"
+          bash .release-tools/package-linux-extras.sh src-tauri/target/release/nodesend dist/linux-release "$version" "$build"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             cp version.json updates/stable/latest.json dist/linux-release/
@@ -1638,7 +1828,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push'
-    needs: [desktop-mobile, linux]
+    needs: [windows, android, linux]
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v7
