@@ -677,7 +677,7 @@ jobs:
           $packages | Copy-Item -Destination release-output
           Copy-Item version.json,updates/stable/latest.json release-output
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: release-windows
           path: release-output/*
@@ -1314,7 +1314,7 @@ jobs:
           $packages | Copy-Item -Destination release-output
           Copy-Item version.json,updates/stable/latest.json release-output
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: release-android
           path: release-output/*
@@ -1748,7 +1748,7 @@ jobs:
 
       - name: Upload Linux build artifacts
         if: github.event_name == 'push'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: release-linux
           path: |
@@ -2541,15 +2541,15 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: release-windows
           path: release-input/windows
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: release-android
           path: release-input/android
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: release-linux
           path: release-input/linux

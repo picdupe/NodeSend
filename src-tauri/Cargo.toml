@@ -114,9 +114,9 @@ windows = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Fo
 [dev-dependencies]
 smb2 = "0.27"
 
-[target.'cfg(target_arch = "aarch64")'.dependencies]
-# sha2 0.10 uses runtime SHA-NI detection on x86 by default. Its ARM64
-# runtime SHA2 backend requires asm; unsupported CPUs retain software fallback.
+[target.'cfg(all(target_arch = "aarch64", not(target_env = "msvc")))'.dependencies]
+# sha2-asm's ARM64 assembly requires a toolchain that accepts GNU assembly.
+# Windows ARM64 with MSVC uses the default portable backend.
 sha2 = { version = "0.10", features = ["asm"] }
 
 [profile.dev]
