@@ -182,11 +182,6 @@ pub fn initialize(app: &AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn log_update_check_failure(channel: String, detail: String) {
-    tracing::warn!(%channel, detail = ?detail, "Update check failed");
-}
-
-#[tauri::command]
 pub fn get_update_sources(app: AppHandle, channel: String) -> Result<Vec<String>, String> {
     load_sources(&app, &channel)
 }

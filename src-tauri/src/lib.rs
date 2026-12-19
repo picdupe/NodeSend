@@ -283,7 +283,7 @@ pub fn run() {
             updater::check_update,
             #[cfg(desktop)]
             update_sources::get_update_sources,
-            update_sources::log_update_check_failure,
+            log_update_check_failure,
             #[cfg(desktop)]
             updater::download_update,
             #[cfg(desktop)]
@@ -295,6 +295,11 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("Failed to start NodeSend");
+}
+
+#[tauri::command]
+fn log_update_check_failure(channel: String, detail: String) {
+    tracing::warn!(%channel, detail = ?detail, "Update check failed");
 }
 
 /// 初始化日志（tracing）。RUST_LOG 环境变量可覆盖级别，默认 info。
