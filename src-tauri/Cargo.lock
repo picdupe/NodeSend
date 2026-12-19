@@ -4005,7 +4005,7 @@ dependencies = [
 
 [[package]]
 name = "nodesend"
-version = "0.1.9-build.140"
+version = "0.1.9-build.141"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -4050,6 +4050,7 @@ dependencies = [
  "tauri-plugin-deep-link",
  "tauri-plugin-os",
  "tauri-plugin-updater",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",

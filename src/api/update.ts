@@ -9,6 +9,7 @@ export interface UpdateEndpoints {
 }
 
 export interface UpdateInfo {
+  manualInstall?: boolean;
   version: string;
   currentVersion: string;
   notes: string | null;

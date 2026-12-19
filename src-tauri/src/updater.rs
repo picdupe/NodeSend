@@ -13,6 +13,10 @@ use url::Url;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 
+#[cfg(target_os = "linux")]
+#[path = "updater_linux.rs"]
+mod linux;
+
 #[derive(Default)]
 pub struct PendingUpdateState(Mutex<Option<PendingUpdate>>);
 
@@ -35,6 +39,7 @@ pub struct UpdateInfo {
     pub release_page_url: String,
     pub channel: String,
     pub protocol_version: Option<u16>,
+    pub manual_install: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -120,6 +125,8 @@ async fn check_source(
         .build()?
         .check()
         .await?;
+    #[cfg(target_os = "linux")]
+    let update = update.map(linux::select_package).transpose()?;
     Ok(update)
 }
 
@@ -253,6 +260,10 @@ pub async fn check_update(
             release_page_url,
             channel,
             protocol_version,
+            #[cfg(target_os = "linux")]
+            manual_install: linux::requires_manual_install(&update),
+            #[cfg(not(target_os = "linux"))]
+            manual_install: false,
         };
         *pending
             .0
@@ -291,6 +302,13 @@ pub async fn download_update(
         .map_err(|_| "Update status is temporarily unavailable.".to_string())?
         .take()
         .ok_or_else(|| "Check for updates first.".to_string())?;
+    if current.downloaded.is_some() {
+        *pending
+            .0
+            .lock()
+            .map_err(|_| "Update status is temporarily unavailable.".to_string())? = Some(current);
+        return Ok(());
+    }
     match download_verified(&current.update, &on_progress).await {
         Ok(bytes) => {
             current.downloaded = Some(bytes);
@@ -431,7 +449,11 @@ pub async fn install_update(
         bytes = bytes.len(),
         "Downloaded update package; launching installer"
     );
-    match current.update.install(&bytes) {
+    #[cfg(target_os = "linux")]
+    let result = linux::install(&current.update, &bytes).await;
+    #[cfg(not(target_os = "linux"))]
+    let result = current.update.install(&bytes);
+    match result {
         Ok(()) => {
             tracing::info!("Update installer started");
             Ok(())
@@ -444,7 +466,7 @@ pub async fn install_update(
                 .lock()
                 .map_err(|_| "Update status is temporarily unavailable.".to_string())? =
                 Some(current);
-            Err(format!("Failed to launch the update installer: {error}"))
+            Err("UPDATE_INSTALLER_LAUNCH_FAILED".into())
         }
     }
 }

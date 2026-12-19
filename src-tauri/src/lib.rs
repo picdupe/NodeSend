@@ -283,6 +283,7 @@ pub fn run() {
             updater::check_update,
             #[cfg(desktop)]
             update_sources::get_update_sources,
+            update_sources::log_update_check_failure,
             #[cfg(desktop)]
             updater::download_update,
             #[cfg(desktop)]

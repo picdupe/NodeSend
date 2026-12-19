@@ -1724,6 +1724,8 @@ jobs:
       - name: Stage Linux packages
         id: metadata
         shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           version=$(python3 -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["version"])')
           build=$(python3 -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["build"])')
@@ -1751,6 +1753,34 @@ jobs:
           cp -- "${debs[0]}" "dist/linux-release/NodeSend_${version}.${build}_amd64.deb"
           cp -- "${rpms[0]}" "dist/linux-release/NodeSend_${version}.${build}_x86_64.rpm"
           bash .release-tools/package-linux-extras.sh src-tauri/target/release/nodesend dist/linux-release "$version" "$build"
+          packages=(
+            "NodeSend_${version}.${build}_amd64.deb"
+            "NodeSend_${version}.${build}_x86_64.rpm"
+            "nodesend-${version}-${build}-x86_64.pkg.tar.zst"
+            "NodeSend_${version}.${build}_x86_64.flatpak"
+          )
+          for package in "${packages[@]}"; do
+            env -u TAURI_SIGNING_PRIVATE_KEY npm exec -- tauri signer sign \
+              --private-key-path "$TAURI_SIGNING_PRIVATE_KEY" \
+              --app-version "$version-build.$build" "dist/linux-release/$package"
+          done
+          python3 - "$tag" "${packages[@]}" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          tag, *packages = sys.argv[1:]
+          path = Path("updates/stable/latest.json")
+          manifest = json.loads(path.read_text(encoding="utf-8"))
+          for kind, name in zip(("deb", "rpm", "arch", "flatpak"), packages, strict=True):
+              signature = (Path("dist/linux-release") / (name + ".sig")).read_text().strip()
+              manifest["platforms"][f"linux-x86_64-{kind}"] = {
+                  "url": f"https://gitcode.com/picdupe/NodeSend/releases/download/{tag}/{name}",
+                  "fallback_urls": [f"https://github.com/picdupe/NodeSend/releases/download/{tag}/{name}"],
+                  "signature": signature,
+              }
+          path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             cp version.json updates/stable/latest.json dist/linux-release/
@@ -2365,6 +2395,18 @@ jobs:
               '        $merged.version -cne "$version-build.$build") { throw \'Platform manifests have different versions.\' }\n'
               '    $merged.android = $android.android\n'
               "    $merged.platforms['linux-x86_64'] = $linux.platforms['linux-x86_64']\n"
+              "    foreach ($kind in @('deb', 'rpm', 'arch', 'flatpak')) {\n"
+              '        $key = "linux-x86_64-$kind"\n'
+              '        $entry = $linux.platforms[$key]\n'
+              "        if (-not $entry) { throw \"Missing Linux updater entry: $key\" }\n"
+              '        $name = [IO.Path]::GetFileName(([uri]$entry.url).AbsolutePath)\n'
+              '        $path = Join-Path $projectRoot "release-input/linux/$name"\n'
+              '        if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or\n'
+              '            $entry.signature -cne (Get-Content -LiteralPath "$path.sig" -Raw).Trim()) {\n'
+              '            throw "Linux updater metadata does not match $name."\n'
+              '        }\n'
+              '        $merged.platforms[$key] = $entry\n'
+              '    }\n'
               "    $linuxPackage = $merged.platforms['linux-x86_64']\n"
               '    $imageName = "NodeSend_v${publicVersion}_x86_64.AppImage"\n'
               '    $imagePath = Join-Path $projectRoot "release-input/linux/$imageName"\n'
@@ -2501,8 +2543,8 @@ jobs:
               "        '^NodeSend_\\d+\\.\\d+\\.\\d+\\.\\d+_x64(?:_(zh-CN|zh-TW|en-US|ja-JP))?\\.msi$',\n"
               "        '^NodeSend_v\\d+\\.\\d+\\.\\d+\\.\\d+(?:-(?:arm64-v8a|armeabi-v7a|x86|x86_64|universal))?-release\\.apk$',\n"
               "        '^NodeSend_v\\d+\\.\\d+\\.\\d+\\.\\d+_x86_64\\.AppImage(?:\\.sig)?$',\n"
-              "        '^NodeSend_\\d+\\.\\d+\\.\\d+\\.\\d+_(?:amd64\\.deb|x86_64\\.(?:flatpak|rpm))$',\n"
-              "        '^nodesend-\\d+\\.\\d+\\.\\d+-\\d+-x86_64\\.pkg\\.tar\\.zst$'\n"
+              "        '^NodeSend_\\d+\\.\\d+\\.\\d+\\.\\d+_(?:amd64\\.deb|x86_64\\.(?:flatpak|rpm))(?:\\.sig)?$',\n"
+              "        '^nodesend-\\d+\\.\\d+\\.\\d+-\\d+-x86_64\\.pkg\\.tar\\.zst(?:\\.sig)?$'\n"
               '    )\n'
               '    return @($Assets | Where-Object {\n'
               '        $assetName = [string]$_.name\n'

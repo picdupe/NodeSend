@@ -60,12 +60,14 @@ export function UpdateDialog({ update, onClose, onSkip }: {
       }
     } catch (reason) {
       setPhase('error');
-      setError(errorText(reason));
+      setError(String(reason) === 'UPDATE_INSTALLER_LAUNCH_FAILED'
+        ? t('updateDialog.installerLaunchFailed')
+        : errorText(reason));
     }
   }
 
   async function openReleasePage() {
-    try { await openUpdateUrl(update.releasePageUrl); }
+    try { await openUpdateUrl(update.manualInstall ? update.downloadUrl : update.releasePageUrl); }
     catch (reason) { setError(errorText(reason)); }
   }
 
@@ -94,7 +96,9 @@ export function UpdateDialog({ update, onClose, onSkip }: {
         {phase === 'prompt' && <>
           <button type="button" onClick={onSkip}>{t('updateDialog.skip')}</button>
           <button type="button" onClick={onClose}>{t('updateDialog.remindLater')}</button>
-          <button type="button" className="primary" onClick={() => void applyNow()}>{t('updateDialog.updateNow')}</button>
+          <button type="button" className="primary" onClick={() => void (update.manualInstall ? openReleasePage() : applyNow())}>
+            {t(update.manualInstall ? 'updateDialog.browserInstall' : 'updateDialog.updateNow')}
+          </button>
         </>}
         {busy && <button type="button" disabled>{phase === 'downloading' ? t('updateDialog.downloading') : t('updateDialog.installing')}</button>}
         {phase === 'done' && <button type="button" className="primary" onClick={onClose}>{t('updateDialog.done')}</button>}
