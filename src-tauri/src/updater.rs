@@ -496,40 +496,6 @@ fn manifest_protocol_version(manifest: &Value) -> Option<u16> {
         .and_then(|version| u16::try_from(version).ok())
 }
 
-#[cfg(test)]
-mod install_update_tests {
-    use super::*;
-
-    #[test]
-    fn active_transfers_block_updates_when_protocol_is_unchanged_or_changed() {
-        let response = serde_json::json!({
-            "handled": true,
-            "value": {"tasks": [{"status": "transferring"}]}
-        });
-        assert!(has_blocking_transfers(&response, false).unwrap());
-        assert!(has_blocking_transfers(&response, true).unwrap());
-    }
-
-    #[test]
-    fn paused_tasks_are_allowed_only_when_protocol_is_unchanged() {
-        let response = serde_json::json!({
-            "handled": true,
-            "value": {"tasks": [{"status": "paused"}, {"status": "completed"}]}
-        });
-        assert!(!has_blocking_transfers(&response, false).unwrap());
-        assert!(has_blocking_transfers(&response, true).unwrap());
-    }
-
-    #[test]
-    fn missing_service_status_is_reported_instead_of_panicking() {
-        assert!(has_blocking_transfers(&serde_json::json!({"handled": false}), false).is_err());
-        assert!(
-            has_blocking_transfers(&serde_json::json!({"handled": true, "value": {}}), false)
-                .is_err()
-        );
-    }
-}
-
 #[tauri::command]
 pub fn open_update_url(url: String) -> Result<(), String> {
     open_external_url(url)

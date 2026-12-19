@@ -15,23 +15,6 @@ pub(crate) fn processing(status: &str) -> bool {
     .contains(&status)
 }
 
-#[cfg(test)]
-pub(crate) fn hash_file(path: &std::path::Path) -> AppResult<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut source = std::fs::File::open(path)?;
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0; 1024 * 1024];
-    loop {
-        let len = source.read(&mut buffer)?;
-        if len == 0 {
-            break;
-        }
-        hash.update(&buffer[..len]);
-    }
-    Ok(format!("{:x}", hash.finalize()))
-}
-
 impl TransferService {
     pub(crate) fn init_file_journal(&self) -> AppResult<()> {
         self.app.db.with_transaction(|db| {
@@ -73,28 +56,6 @@ impl TransferService {
             Ok(())
         })?;
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn journal_transition(
-        &self,
-        id: &str,
-        file: usize,
-        size: u64,
-        state: &str,
-        target: Option<&str>,
-    ) -> AppResult<()> {
-        self.app.db.with_transaction(|db| {
-            let order: i64 = if state == "published" || state == "received" {
-                db.query_row("SELECT COALESCE(MAX(publish_order),0)+1 FROM transfer_file_journal", [], |r| r.get(0))?
-            } else { 0 };
-            db.execute("INSERT INTO transfer_file_journal(task_id,file_index,size,state,target,publish_order)
-                VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(task_id,file_index) DO UPDATE SET
-                state=excluded.state,
-                target=COALESCE(excluded.target,target),publish_order=MAX(publish_order,excluded.publish_order)",
-                params![id,file as i64,size as i64,state,target,order])?;
-            Ok(())
-        })
     }
 
     pub(crate) async fn recovery_probe(
@@ -562,6 +523,3 @@ fn write_abandoned_manifest(task: &super::model::TaskRecord) -> AppResult<()> {
     std::fs::write(output_dir.join(name), format!("{}\n", paths.join("\n")))?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

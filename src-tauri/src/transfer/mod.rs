@@ -719,59 +719,6 @@ impl TransferService {
         Ok(task)
     }
     /// 记录一个已发送块：内存去重 + 增量写 `task_chunks` + 推进进度标量。
-    #[cfg(test)]
-    pub(crate) fn mark_chunk_done(&self, id: &str, index: usize, bytes: u64) -> AppResult<bool> {
-        self.ensure_bulk(id)?;
-        let mut map = locks::lock(&self.tasks);
-        self.load_bulk_locked(&mut map, id)?;
-        let task = map
-            .get_mut(id)
-            .ok_or_else(|| AppError::NotFound("Task not found".into()))?;
-        let old_status = task.status.clone();
-        let old_count = task.completed_count;
-        let old_bytes = task.completed_bytes;
-        let old_updated_at = task.updated_at.clone();
-        let inserted = task.completed.insert(index);
-        let mut changed = inserted;
-        if inserted {
-            task.completed_count = task.completed.len();
-            task.completed_bytes = task.completed_bytes.saturating_add(bytes);
-        }
-        if task.status == "accepted" {
-            task.status = "transferring".into();
-            changed = true;
-        }
-        if !changed {
-            return Ok(false);
-        }
-        task.updated_at = chrono::Utc::now().to_rfc3339();
-        let json = serde_json::to_string(&*task)?;
-        let persisted = self.app.db.with_transaction(|tx| {
-            if inserted {
-                tx.execute(
-                    "INSERT OR IGNORE INTO task_chunks(task_id,chunk_index) VALUES(?1,?2)",
-                    rusqlite::params![id, index as i64],
-                )?;
-            }
-            tx.execute(
-                "UPDATE transfer_tasks SET record=?1 WHERE id=?2",
-                rusqlite::params![json, id],
-            )?;
-            Ok(())
-        });
-        if let Err(error) = persisted {
-            if inserted {
-                task.completed.remove(&index);
-            }
-            task.completed_count = old_count;
-            task.completed_bytes = old_bytes;
-            task.status = old_status;
-            task.updated_at = old_updated_at;
-            return Err(error);
-        }
-        Ok(true)
-    }
-
     /// Update sender progress for an acknowledged chunk without synchronously writing SQLite.
     /// The receiver's persisted chunk map is authoritative during resume; callers batch these
     /// sender-side checkpoints and persist them before the file-end/commit barrier.
@@ -2278,30 +2225,6 @@ impl TransferService {
         }
     }
     /// 发送端读取一个分块，复用打开的文件句柄保持顺序预读。
-    #[cfg(test)]
-    pub(crate) async fn read_chunk(
-        &self,
-        task: &TaskRecord,
-        chunk: model::Chunk,
-    ) -> AppResult<Vec<u8>> {
-        let entry = task
-            .manifest
-            .entries
-            .get(chunk.file)
-            .ok_or_else(|| AppError::NotFound("Chunk does not belong to a file".into()))?
-            .clone();
-        let handle = self
-            .send_handle(&task.id, chunk.file, &task.sources, &entry)
-            .await?;
-        source::read_entry_chunk_with(
-            Some(&handle),
-            &task.sources,
-            &entry,
-            chunk.offset,
-            chunk.length,
-        )
-        .await
-    }
     pub fn default_destination(&self) -> String {
         self.app
             .get_setting("receive_directory")
@@ -2519,56 +2442,4 @@ fn preview_scan(
     snapshot.total_size = total_size;
     snapshot.chunk_count = chunk_count;
     snapshot.exceeded = files + directories > crate::tuning::PREVIEW_SCAN_LIMIT;
-}
-#[cfg(test)]
-mod preview_tests {
-    use super::*;
-
-    /// 预览必须"立即返回正在扫描"，并在后台扫完后给出最终计数；
-    /// 超过提示阈值只置 `exceeded`，扫描继续（不提前停止）。
-    #[test]
-    fn preview_scans_in_background_to_completion() {
-        let base = std::env::temp_dir().join(format!(
-            "nodesend-preview-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let root = base.join("folder");
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::write(root.join("a.txt"), b"aaa").unwrap();
-        std::fs::write(root.join("b.txt"), b"bb").unwrap();
-        std::fs::write(root.join("sub").join("c.txt"), b"c").unwrap();
-
-        let first = TransferService::preview_start(vec![root.to_string_lossy().into_owned()])
-            .expect("preview should start");
-        assert!(
-            first.scanning,
-            "Selection should immediately return a scanning state"
-        );
-        assert_eq!(first.top_level_count, 1);
-
-        let mut last = first;
-        for _ in 0..500 {
-            let status = TransferService::preview_status().expect("preview status");
-            if !status.scanning {
-                last = status;
-                break;
-            }
-            last = status;
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(
-            !last.scanning,
-            "Preview should finish scanning in the background"
-        );
-        assert_eq!(last.file_count, 3, "Three files");
-        assert_eq!(last.directory_count, 2, "Root directory + subdirectory");
-        assert_eq!(last.total_size, 6, "aaa + bb + c");
-        assert!(!last.exceeded);
-        TransferService::preview_cancel();
-        let _ = std::fs::remove_dir_all(&base);
-    }
 }

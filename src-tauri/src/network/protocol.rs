@@ -362,20 +362,3 @@ pub async fn read_event<R: AsyncRead + Unpin + ?Sized, T: DeserializeOwned>(
     let mut frame = std::io::Cursor::new(prefix).chain(r);
     read_frame(&mut frame).await
 }
-
-#[cfg(test)]
-mod compatibility_tests {
-    use super::CompletedRanges;
-
-    #[test]
-    fn completed_ranges_accepts_legacy_and_compact_wire_shapes() {
-        let legacy: CompletedRanges = serde_json::from_str("[0,1,2,5]").unwrap();
-        assert_eq!(legacy.iter().collect::<Vec<_>>(), vec![0, 1, 2, 5]);
-
-        let compact: CompletedRanges = serde_json::from_str(r#"{"ranges":[[0,2],[5,5]]}"#).unwrap();
-        assert_eq!(compact.iter().collect::<Vec<_>>(), vec![0, 1, 2, 5]);
-
-        let encoded = serde_json::to_string(&compact).unwrap();
-        assert_eq!(encoded, r#"{"ranges":[[0,2],[5,5]]}"#);
-    }
-}

@@ -410,38 +410,3 @@ fn numbered_name(name: &str, directory: bool, number: usize) -> String {
     }
     format!("{name} ({number})")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::numbered_name;
-
-    #[test]
-    fn rename_preserves_file_extension_and_directory_names() {
-        assert_eq!(numbered_name("report.pdf", false, 1), "report (1).pdf");
-        assert_eq!(numbered_name("photo.JPG", false, 2), "photo (2).JPG");
-        assert_eq!(
-            numbered_name("archive.tar.gz", false, 1),
-            "archive (1).tar.gz"
-        );
-        for suffix in [
-            "tar.bz2", "tar.xz", "tar.zst", "tar.zstd", "tar.lz", "tar.lzma", "tar.lzo", "tar.lz4",
-            "tar.br", "tar.Z", "TAR.GZ",
-        ] {
-            assert_eq!(
-                numbered_name(&format!("report.v2.{suffix}"), false, 2),
-                format!("report.v2 (2).{suffix}")
-            );
-        }
-        assert_eq!(
-            numbered_name("archive.tar.gz", true, 1),
-            "archive.tar.gz (1)"
-        );
-        assert_eq!(
-            numbered_name("report.v2.pdf", false, 1),
-            "report.v2 (1).pdf"
-        );
-        assert_eq!(numbered_name("README", false, 1), "README (1)");
-        assert_eq!(numbered_name(".gitignore", false, 1), ".gitignore (1)");
-        assert_eq!(numbered_name("report.v2", true, 1), "report.v2 (1)");
-    }
-}

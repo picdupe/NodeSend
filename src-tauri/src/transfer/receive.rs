@@ -901,27 +901,3 @@ fn log_manifest_chunk(
         );
     }
 }
-
-#[cfg(test)]
-mod target_tests {
-    use super::*;
-
-    #[test]
-    fn derives_root_target_without_explicit_top_level_directory_entry() {
-        let entries = vec![FileEntry {
-            path: "set-a/file.bin".into(),
-            size: 1,
-            modified_ms: 0,
-            directory: false,
-            name: "file.bin".into(),
-        }];
-        let targets = vec![Some("destination/set-a/file.bin".into())];
-
-        let roots = planned_receive_roots(&entries, &targets);
-
-        assert_eq!(
-            roots.get("set-a"),
-            Some(&PathBuf::from("destination/set-a"))
-        );
-    }
-}

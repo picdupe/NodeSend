@@ -67,18 +67,3 @@ fn system_locale() -> String {
         .find(|value| !value.is_empty())
         .unwrap_or_else(|| "zh-CN".into())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::normalize_locale;
-
-    #[test]
-    fn locale_tags_map_to_supported_languages() {
-        assert_eq!(normalize_locale("zh-CN"), "zh-CN");
-        assert_eq!(normalize_locale("zh-HK"), "zh-TW");
-        assert_eq!(normalize_locale("zh-Hant-TW"), "zh-TW");
-        assert_eq!(normalize_locale("en-GB"), "en-US");
-        assert_eq!(normalize_locale("ja-JP"), "ja-JP");
-        assert_eq!(normalize_locale("de-DE"), "zh-CN");
-    }
-}

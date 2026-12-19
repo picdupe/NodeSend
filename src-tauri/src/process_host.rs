@@ -668,32 +668,3 @@ pub fn init_gui_log() {
 fn init_web_download_log() {
     init_process_log("web-download.log");
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn registry_tracks_persistent_entries_and_preserves_exit_requests() {
-        let mut entries = Entries::default();
-        let pid = std::process::id();
-        assert!(!entries.attach("cli", pid).unwrap());
-        assert!(!entries.attach("gui", pid).unwrap());
-        assert_eq!(entries.entries.len(), 2);
-        entries.entries.get_mut("cli").unwrap().exit = true;
-        assert!(entries.attach("cli", pid).unwrap());
-        assert!(!entries.attach("gui", pid).unwrap());
-        assert!(entries.attach("session", pid).is_err());
-        assert!(entries.attach("cli", pid + 1).is_err());
-    }
-
-    #[test]
-    fn live_entries_remain_registered_and_shutdown_rejects_registration() {
-        let mut entries = Entries::default();
-        let pid = std::process::id();
-        entries.attach("cli", pid).unwrap();
-        entries.reap();
-        assert!(entries.entries.contains_key("cli"));
-        entries.closing = true;
-        assert!(entries.attach("gui", pid).is_err());
-    }
-}

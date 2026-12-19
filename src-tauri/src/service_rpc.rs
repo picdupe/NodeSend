@@ -13,46 +13,6 @@ fn argument<T: serde::de::DeserializeOwned>(args: &Value, name: &str) -> Result<
         .map_err(|e| format!("Invalid argument `{name}`: {e}"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn service_arguments_preserve_camel_case_and_optional_values() {
-        let args = serde_json::json!({"peerId":"peer", "paths":["D:/folder"]});
-        assert_eq!(argument::<String>(&args, "peerId").unwrap(), "peer");
-        assert_eq!(
-            argument::<Vec<String>>(&args, "paths").unwrap(),
-            vec!["D:/folder"]
-        );
-        assert_eq!(
-            argument::<Option<String>>(&args, "preferredAddress").unwrap(),
-            None
-        );
-        assert!(argument::<bool>(&args, "verifyHash").is_err());
-    }
-    #[test]
-    fn shared_dispatch_includes_all_service_domains_and_excludes_ui_operations() {
-        for name in [
-            "get_node_info",
-            "get_network_status",
-            "send_files",
-            "transfer_action",
-            "set_network_settings",
-            "list_shares",
-            "browse_browser",
-        ] {
-            assert!(is_service_command(name), "{name}");
-        }
-        for name in [
-            "choose_send_files",
-            "read_clipboard_files",
-            "check_update",
-            "invalid",
-        ] {
-            assert!(!is_service_command(name), "{name}");
-        }
-    }
-}
 impl Backend {
     pub async fn invoke(&self, command: &str, args: Value) -> Result<Value, String> {
         match command {

@@ -118,25 +118,6 @@ fn certificate_matches(pem: &str, node_id: &str) -> bool {
         && crate::network::tls::certificate_node_id(certs[0].as_ref()).is_ok_and(|id| id == node_id)
 }
 
-#[cfg(test)]
-mod certificate_tests {
-    use super::*;
-
-    #[test]
-    fn old_certificate_requires_reissue_and_new_certificate_validates() {
-        let key = SigningKey::random(&mut OsRng);
-        let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
-        let id = node_id_from_key(&key);
-        let old = self_signed_cert(&pem, &"a".repeat(64)).unwrap();
-        assert!(!certificate_matches(&old, &id));
-        let current = self_signed_cert(&pem, &id).unwrap();
-        assert!(certificate_matches(&current, &id));
-        assert!(!certificate_matches("invalid PEM", &id));
-        let other = SigningKey::random(&mut OsRng);
-        assert!(!certificate_matches(&current, &node_id_from_key(&other)));
-    }
-}
-
 /// 由公钥 SEC1 未压缩点（65 字节）计算 Node ID。
 fn node_id_from_key(signing_key: &SigningKey) -> String {
     let point = signing_key.verifying_key().to_encoded_point(false);

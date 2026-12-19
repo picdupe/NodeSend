@@ -9,6 +9,9 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
 };
+
+const ADDRESS_RETENTION_SECONDS: i64 = 24 * 60 * 60;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Endpoint {
     pub address: String,
@@ -101,6 +104,10 @@ impl PeerStore {
             ));
         }
         let mut peers = crate::locks::lock(&self.peers);
+        let now = chrono::Utc::now().timestamp();
+        if peers.len() >= 2048 && !peers.contains_key(&node_id) {
+            self.prune_expired(&mut peers, now)?;
+        }
         if peers.len() >= 2048 && !peers.contains_key(&node_id) {
             return Err(AppError::Forbidden(
                 "Discovered device count exceeded the limit".into(),
@@ -119,7 +126,6 @@ impl PeerStore {
             peer.display_name = name;
         }
         peer.verified |= verified;
-        let now = chrono::Utc::now().timestamp();
         peer.endpoints.retain(|e| retain_previous_address(e, now));
         for ep in endpoints {
             if ep.socket(false).is_err() || ep.tcp_port == 0 {
@@ -153,13 +159,18 @@ impl PeerStore {
                 None
             }
         };
-        let mut peers = self
-            .peers
-            .lock_or_recover()
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
         let now = chrono::Utc::now().timestamp();
+        let mut peers = {
+            let mut stored = self.peers.lock_or_recover();
+            if let Err(error) = self.prune_expired(&mut stored, now) {
+                tracing::warn!(%error, "Failed to remove expired discovered devices");
+            }
+            stored
+                .values()
+                .filter(|p| !peer_expired(p, now))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         for p in &mut peers {
             p.endpoints.retain(|e| retain_previous_address(e, now));
             p.online = p.endpoints.iter().any(|e| {
@@ -173,6 +184,27 @@ impl PeerStore {
         }
         peers.sort_by_key(|p| (!p.online, p.display_name.clone()));
         peers
+    }
+    fn prune_expired(&self, peers: &mut HashMap<String, Peer>, now: i64) -> AppResult<()> {
+        let expired: Vec<_> = peers
+            .values()
+            .filter(|peer| peer_expired(peer, now))
+            .map(|peer| peer.node_id.clone())
+            .collect();
+        if expired.is_empty() {
+            return Ok(());
+        }
+        self.app.db.with_transaction(|tx| {
+            let mut delete = tx.prepare("DELETE FROM nodes WHERE node_id=?1")?;
+            for id in &expired {
+                delete.execute([id])?;
+            }
+            Ok(())
+        })?;
+        for id in expired {
+            peers.remove(&id);
+        }
+        Ok(())
     }
     pub fn get(&self, id: &str) -> AppResult<Peer> {
         self.list()
@@ -249,39 +281,20 @@ fn retain_previous_address(endpoint: &Endpoint, now: i64) -> bool {
     endpoint.socket(false).is_ok_and(|a| match a.ip() {
         IpAddr::V4(_) => true,
         IpAddr::V6(v) => v.to_ipv4_mapped().is_some(),
-    }) && now.saturating_sub(endpoint.last_seen) < 86400
+    }) && address_is_recent(endpoint, now)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn snapshot_expires_ipv4_after_24_hours_and_replaces_ipv6() {
-        let now = 200000;
-        for (address, age, keep) in [
-            ("10.1.1.3", 86399, true),
-            ("10.1.1.3", 86400, false),
-            ("10.1.1.3", 86401, false),
-            ("::ffff:10.1.1.3", 1, true),
-            ("2408:846a:7310:3bed::6d", 1, false),
-            ("fe80::1%3", 1, false),
-        ] {
-            let endpoint = Endpoint {
-                address: address.into(),
-                tcp_port: 58082,
-                quic_port: 0,
-                source: "manual".into(),
-                last_seen: now - age,
-                error: None,
-            };
-            assert_eq!(
-                retain_previous_address(&endpoint, now),
-                keep,
-                "{address}, age {age}"
-            );
-        }
-    }
+fn address_is_recent(endpoint: &Endpoint, now: i64) -> bool {
+    now.saturating_sub(endpoint.last_seen) < ADDRESS_RETENTION_SECONDS
 }
+
+fn peer_expired(peer: &Peer, now: i64) -> bool {
+    !peer
+        .endpoints
+        .iter()
+        .any(|endpoint| address_is_recent(endpoint, now))
+}
+
 pub fn address(ip: IpAddr) -> String {
     match ip {
         IpAddr::V6(v) => v

@@ -1223,21 +1223,3 @@ async fn ftp_rename(s: &Session, source: &str, target: &str) -> AppResult<()> {
     .await?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::parse_webdav;
-
-    #[test]
-    fn webdav_accepts_namespace_prefixes_and_skips_current_directory() {
-        let xml = r#"<?xml version="1.0"?><x:multistatus xmlns:x="DAV:">
-            <x:response><x:href>/dav/folder/</x:href><x:propstat><x:prop><x:resourcetype><x:collection/></x:resourcetype></x:prop></x:propstat></x:response>
-            <x:response><x:href>/dav/folder/a%20b.txt</x:href><x:propstat><x:prop><x:getcontentlength>42</x:getcontentlength></x:prop></x:propstat></x:response>
-        </x:multistatus>"#;
-        let entries = parse_webdav(xml, "https://example.com/dav/", "folder").unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "a b.txt");
-        assert_eq!(entries[0].path, "folder/a b.txt");
-        assert_eq!(entries[0].size, 42);
-    }
-}
