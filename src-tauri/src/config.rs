@@ -1,6 +1,6 @@
 //! 文件功能：应用本地路径配置（所有 NodeSend 本地数据的位置约定）。
 //!
-//! - 基线 §45/§21：数据、身份、数据库等分别落盘，Windows 位于 %APPDATA%/NodeSend，其他平台使用 Tauri app_data_dir；
+//! - Windows 和 Linux 在系统数据目录下使用 NodeSend，其他平台使用 Tauri app_data_dir；
 //! - 身份私钥（identity_key）只保存在本机，不参与导出/同步（基线 §2.1、§35）；
 //! - 后续按 §21 支持自定义各类存储位置，初版使用统一数据目录。
 use std::path::PathBuf;
@@ -24,13 +24,19 @@ pub fn app_data_dir(_tauri_dir: PathBuf) -> std::io::Result<PathBuf> {
                 )
             })
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        dirs::data_dir()
+            .map(|root| root.join("NodeSend"))
+            .ok_or_else(|| std::io::Error::other("Linux application data directory unavailable"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     Ok(_tauri_dir)
 }
 
 #[derive(Debug, Clone)]
 pub struct AppPaths {
-    /// 数据根目录（Windows 使用软件名，其他平台使用 Tauri app_data_dir）
+    /// 数据根目录
     pub data_dir: PathBuf,
     /// SQLite 数据库文件
     pub db_file: PathBuf,

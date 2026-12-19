@@ -76,9 +76,9 @@ fn cli_text_args(key: &str, args: &[(&str, &str)]) -> String {
 }
 pub(crate) async fn build_backend() -> Result<Arc<crate::service_rpc::Backend>, String> {
     let data = dirs::data_dir().ok_or_else(|| cli_text("dataDirectoryUnavailable"))?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let data = crate::config::app_data_dir(data).map_err(|e| e.to_string())?;
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let data = data.join("NodeSend");
     let app = AppService::init(AppPaths::new(data)).map_err(|e| e.to_string())?;
     let network = NetworkManager::start(app.clone())

@@ -1741,6 +1741,11 @@ jobs:
           fi
           dpkg-deb --info "${debs[0]}"
           rpm -qp "${rpms[0]}"
+          if [[ "$(dpkg-deb --field "${debs[0]}" Package)" != nodesend ||
+                "$(rpm -qp --queryformat '%{NAME}' "${rpms[0]}")" != nodesend ]]; then
+            echo 'Expected the Debian and RPM package names to be nodesend.' >&2
+            exit 1
+          fi
           mkdir -p dist/linux-release
           cp -- "$appimage" "$appimage.sig" dist/linux-release/
           cp -- "${debs[0]}" "dist/linux-release/NodeSend_${version}.${build}_amd64.deb"
