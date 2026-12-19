@@ -1646,7 +1646,7 @@ jobs:
               '  pacman -Qip ./*.pkg.tar.zst\n'
               '  cp -- ./*.pkg.tar.zst /package/\n'
               "'\n"
-              'cp -- "$work"/*.pkg.tar.zst "$output/"\n'
+              'cp -- "$work/nodesend-${version}-${build}-x86_64.pkg.tar.zst" "$output/NodeSend_${version}.${build}_x86_64.pkg.tar.zst"\n'
               '\n'
               'id=com.picdupe.nodesend\n'
               'runtime=51\n'
@@ -1756,7 +1756,7 @@ jobs:
           packages=(
             "NodeSend_${version}.${build}_amd64.deb"
             "NodeSend_${version}.${build}_x86_64.rpm"
-            "nodesend-${version}-${build}-x86_64.pkg.tar.zst"
+            "NodeSend_${version}.${build}_x86_64.pkg.tar.zst"
             "NodeSend_${version}.${build}_x86_64.flatpak"
           )
           for package in "${packages[@]}"; do
@@ -2543,7 +2543,7 @@ jobs:
               "        '^NodeSend_\\d+\\.\\d+\\.\\d+\\.\\d+_x64(?:_(zh-CN|zh-TW|en-US|ja-JP))?\\.msi$',\n"
               "        '^NodeSend_v\\d+\\.\\d+\\.\\d+\\.\\d+(?:-(?:arm64-v8a|armeabi-v7a|x86|x86_64|universal))?-release\\.apk$',\n"
               "        '^NodeSend_v\\d+\\.\\d+\\.\\d+\\.\\d+_x86_64\\.AppImage(?:\\.sig)?$',\n"
-              "        '^NodeSend_\\d+\\.\\d+\\.\\d+\\.\\d+_(?:amd64\\.deb|x86_64\\.(?:flatpak|rpm))(?:\\.sig)?$',\n"
+              "        '^NodeSend_\\d+\\.\\d+\\.\\d+\\.\\d+_(?:amd64\\.deb|x86_64\\.(?:flatpak|rpm|pkg\\.tar\\.zst))(?:\\.sig)?$',\n"
               "        '^nodesend-\\d+\\.\\d+\\.\\d+-\\d+-x86_64\\.pkg\\.tar\\.zst(?:\\.sig)?$'\n"
               '    )\n'
               '    return @($Assets | Where-Object {\n'
