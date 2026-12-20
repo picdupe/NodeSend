@@ -71,6 +71,7 @@
     "later": "Later",
     "retry": "Retry",
     "previewDone": "Preview mode: no files were downloaded or installed.",
+    "restartFailed": "The update is installed. Quit and reopen NodeSend.",
     "installerLaunchFailed": "Could not start the update installer. Try again or download it in your browser.",
     "missingHash": "The update manifest is missing a SHA-256 checksum.",
     "androidInstall": "The Android installer was opened. Follow the system prompts to finish updating.",

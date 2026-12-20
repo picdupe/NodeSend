@@ -17,6 +17,11 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 #[path = "updater_linux.rs"]
 mod linux;
 
+#[cfg(target_os = "linux")]
+pub fn restart_after_update() -> i32 {
+    linux::restart_after_update()
+}
+
 #[derive(Default)]
 pub struct PendingUpdateState(Mutex<Option<PendingUpdate>>);
 
@@ -418,7 +423,8 @@ pub async fn install_update(
             .ok_or_else(|| "Check for updates and finish downloading first.".to_string())?;
         crate::update_policy::requires_idle_transfers(current.protocol_version)
     };
-    let status = crate::cli::service_invoke(app, "get_network_status".into(), Value::Null).await?;
+    let status =
+        crate::cli::service_invoke(app.clone(), "get_network_status".into(), Value::Null).await?;
     let blocked = has_blocking_transfers(&status, requires_idle)?;
     if blocked {
         let code = if requires_idle {
@@ -455,6 +461,15 @@ pub async fn install_update(
     let result = current.update.install(&bytes);
     match result {
         Ok(()) => {
+            #[cfg(target_os = "linux")]
+            {
+                if let Err(error) = linux::schedule_restart(&current.update).await {
+                    tracing::error!(%error, "Update installed; automatic restart failed");
+                    return Err("UPDATE_RESTART_FAILED".into());
+                }
+                app.exit(0);
+            }
+            #[cfg(not(target_os = "linux"))]
             tracing::info!("Update installer started");
             Ok(())
         }

@@ -19,6 +19,8 @@ struct Entries {
     entries: HashMap<String, Entry>,
     ever_attached: bool,
     closing: bool,
+    #[cfg(target_os = "linux")]
+    updating: bool,
 }
 static ENTRIES: OnceLock<Mutex<Entries>> = OnceLock::new();
 fn registry() -> std::sync::MutexGuard<'static, Entries> {
@@ -46,6 +48,10 @@ impl Entries {
             return Err("Invalid process entry kind".into());
         }
         self.reap();
+        #[cfg(target_os = "linux")]
+        if self.updating && !self.entries.get(kind).is_some_and(|entry| entry.pid == pid) {
+            return Err("NodeSend is restarting after an update".into());
+        }
         if self.entries.get(kind).is_some_and(|old| old.pid != pid) {
             return Err(format!("A different {kind} process is already registered"));
         }
@@ -66,7 +72,15 @@ impl Entries {
 }
 
 fn spawn(arguments: &[&str]) -> Result<u32, String> {
-    let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    #[cfg(target_os = "linux")]
+    let executable = std::env::var_os("APPIMAGE")
+        .map(std::path::PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(std::env::current_exe)
+        .map_err(|error| error.to_string())?;
+    #[cfg(not(target_os = "linux"))]
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut command = Command::new(executable);
     command
         .args(arguments)
         .stdin(Stdio::null())
@@ -159,7 +173,11 @@ pub async fn control(command: &str, args: &[String]) -> Option<Result<Value, Str
             parsed
         }
         "role_probe" => {
-            Ok(json!({"pid":std::process::id(),"accepting_entries":!registry().closing}))
+            let entries = registry();
+            let accepting_entries = !entries.closing;
+            #[cfg(target_os = "linux")]
+            let accepting_entries = accepting_entries && !entries.updating;
+            Ok(json!({"pid":std::process::id(),"accepting_entries":accepting_entries}))
         }
         "entry_heartbeat" => {
             let parsed = (|| {
@@ -192,6 +210,10 @@ pub async fn control(command: &str, args: &[String]) -> Option<Result<Value, Str
         }
         "ensure_cli" => {
             let mut entries = registry();
+            #[cfg(target_os = "linux")]
+            if entries.updating {
+                return Some(Err("NodeSend is restarting after an update".into()));
+            }
             entries.reap();
             if let Some(entry) = entries.entries.get("cli") {
                 if entry.exit {
@@ -223,6 +245,10 @@ pub async fn control(command: &str, args: &[String]) -> Option<Result<Value, Str
                 Err(crate::cli::cli_translate("noGuiEnvironment"))
             } else {
                 let mut entries = registry();
+                #[cfg(target_os = "linux")]
+                if entries.updating {
+                    return Some(Err("NodeSend is restarting after an update".into()));
+                }
                 entries.reap();
                 match spawn(&["--gui-client"]) {
                     Ok(pid) => {
@@ -255,6 +281,26 @@ pub async fn control(command: &str, args: &[String]) -> Option<Result<Value, Str
                 false
             };
             Ok(json!({"running":running}))
+        }
+        #[cfg(target_os = "linux")]
+        "exit_for_update" => {
+            let mut entries = registry();
+            entries.updating = true;
+            for entry in entries.entries.values_mut() {
+                entry.exit = true;
+            }
+            Ok(json!({"ok":true}))
+        }
+        #[cfg(target_os = "linux")]
+        "cancel_update_exit" => {
+            let mut entries = registry();
+            if !entries.closing {
+                entries.updating = false;
+                for entry in entries.entries.values_mut() {
+                    entry.exit = false;
+                }
+            }
+            Ok(json!({"ok":true}))
         }
         "entry_status" => {
             let mut entries = registry();
@@ -429,7 +475,12 @@ pub fn run_web_download(uri: String) -> i32 {
 
 async fn wait_for_web_download(task_id: &str, kind: &str, pid: &str) -> Result<(), String> {
     loop {
-        crate::cli::control("entry_heartbeat", vec![kind.to_string(), pid.to_string()]).await?;
+        let heartbeat =
+            crate::cli::control("entry_heartbeat", vec![kind.to_string(), pid.to_string()]).await?;
+        if heartbeat.get("exit").and_then(Value::as_bool) == Some(true) {
+            let _ = crate::cli::control("entry_detach", vec![kind.into(), pid.into()]).await;
+            return Err("NodeSend is restarting after an update".into());
+        }
         let result =
             crate::cli::invoke_service("web_download_task_status", json!({"taskId": task_id}))
                 .await?;
@@ -531,12 +582,27 @@ pub fn start_gui_entry(app: tauri::AppHandle) {
             .await
             {
                 Ok(value) if value.get("exit").and_then(Value::as_bool) == Some(true) => {
+                    #[cfg(target_os = "linux")]
+                    let _ = crate::cli::control(
+                        "entry_detach",
+                        vec!["gui".into(), std::process::id().to_string()],
+                    )
+                    .await;
                     let handle = app.clone();
+                    #[cfg(target_os = "linux")]
+                    let _ = app.run_on_main_thread(move || handle.exit(0));
+                    #[cfg(not(target_os = "linux"))]
                     let _ = app.run_on_main_thread(move || crate::tray::quit_gui(&handle));
                     break;
                 }
                 Ok(_) => service_unavailable = false,
                 Err(error) => {
+                    #[cfg(target_os = "linux")]
+                    if error.contains("NodeSend is restarting after an update") {
+                        let handle = app.clone();
+                        let _ = app.run_on_main_thread(move || handle.exit(0));
+                        break;
+                    }
                     if !service_unavailable {
                         tracing::warn!(%error, "GUI is waiting for the NodeSend service connection");
                         service_unavailable = true;

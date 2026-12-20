@@ -39,6 +39,7 @@ async fn session<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             version: protocol::VERSION,
             node_id: p.app.identity.node_id.clone(),
             display_name: "NodeSend diagnostic sink (discards files)".into(),
+            device_type: "desktop".into(),
             tcp_port: p.tcp,
             quic_port: p.quic,
         },
@@ -56,11 +57,13 @@ async fn session<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             Request::Offer { .. } => {
                 *p.totals.lock().unwrap() = (None, 0);
                 Response::State {
+                    revision: 0,
                     status: "accepted".into(),
                     completed: Default::default(),
                 }
             }
             Request::Poll { .. } => Response::State {
+                revision: 0,
                 status: "accepted".into(),
                 completed: Default::default(),
             },

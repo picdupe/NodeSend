@@ -14,6 +14,10 @@ fn main() {
     }
 
     match args.first().map(String::as_str) {
+        #[cfg(target_os = "linux")]
+        Some("--restart-after-update") => {
+            std::process::exit(nodesend_lib::updater::restart_after_update())
+        }
         Some("--service-host") => std::process::exit(nodesend_lib::process_host::run_service()),
         Some("--cli-entry") => std::process::exit(nodesend_lib::process_host::run_cli_entry()),
         Some("--gui-client") => {

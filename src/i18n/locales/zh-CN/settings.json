@@ -71,6 +71,7 @@
     "later": "稍后",
     "retry": "重试",
     "previewDone": "预览模式：未下载或安装任何文件。",
+    "restartFailed": "更新已安装，请退出并重新打开 NodeSend。",
     "installerLaunchFailed": "无法启动更新安装程序。请重试，或通过浏览器下载安装。",
     "missingHash": "更新清单缺少 SHA-256 校验值。",
     "androidInstall": "已交给 Android 系统安装器，请按系统提示完成更新。",

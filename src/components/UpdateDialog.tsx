@@ -59,6 +59,11 @@ export function UpdateDialog({ update, onClose, onSkip }: {
         setMessage(t('updateDialog.installerStarted'));
       }
     } catch (reason) {
+      if (String(reason) === 'UPDATE_RESTART_FAILED') {
+        setPhase('done');
+        setMessage(t('updateDialog.restartFailed'));
+        return;
+      }
       setPhase('error');
       setError(String(reason) === 'UPDATE_INSTALLER_LAUNCH_FAILED'
         ? t('updateDialog.installerLaunchFailed')
