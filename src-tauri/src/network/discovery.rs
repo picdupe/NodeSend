@@ -6,7 +6,7 @@ use crate::error::{AppError, AppResult};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
 };
 use tokio::net::UdpSocket;
@@ -205,6 +205,13 @@ async fn udp(
         .await
         .map_err(other)??;
     let socket = UdpSocket::from_std(raw)?;
+    let mut ipv6 = match bind_udp_ipv6(UDP_PORT_START).and_then(UdpSocket::from_std) {
+        Ok(socket) => Some(socket),
+        Err(error) => {
+            tracing::warn!(%error, "IPv6 UDP discovery listener unavailable");
+            None
+        }
+    };
     tracing::info!(port = UDP_PORT_START, "UDP discovery listener started");
     let group = Ipv4Addr::new(239, 255, 58, 81);
     let _ = socket.join_multicast_v4(group, Ipv4Addr::UNSPECIFIED);
@@ -212,10 +219,30 @@ async fn udp(
     crate::locks::lock(&status).udp = true;
     let data = serde_json::to_vec(&hello)?;
     let mut buf = [0; 4096];
+    let mut ipv6_buf = [0; 4096];
     let mut tick = tokio::time::interval(crate::tuning::DISCOVERY_TICK);
     loop {
         tokio::select! {
             _=stop.cancelled()=>break,
+            packet = async {
+                match &ipv6 {
+                    Some(socket) => socket.recv_from(&mut ipv6_buf).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok((n, source)) = packet {
+                    if serde_json::from_slice::<DiscoveryProbe>(&ipv6_buf[..n])
+                        .is_ok_and(|probe| probe.valid() && probe.node_id != hello.node_id)
+                    {
+                        if let Some(socket) = &ipv6 {
+                            let _ = socket.send_to(&data, source).await;
+                        }
+                    }
+                } else {
+                    tracing::warn!(?packet, "IPv6 UDP discovery listener stopped");
+                    ipv6 = None;
+                }
+            },
             _=tick.tick()=>{
                 let _=socket.send_to(&data,(Ipv4Addr::BROADCAST,UDP_PORT_START)).await;
                 let _=socket.send_to(&data,(group,UDP_PORT_START)).await;
@@ -251,6 +278,15 @@ async fn udp(
     }
     crate::locks::lock(&status).udp = false;
     Ok(())
+}
+
+fn bind_udp_ipv6(port: u16) -> std::io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_only_v6(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+    Ok(socket.into())
 }
 
 fn bind_udp_socket(port: u16) -> std::io::Result<std::net::UdpSocket> {

@@ -24,10 +24,24 @@ pub struct Endpoint {
 
 pub(crate) fn endpoint_matches_address(endpoint: &Endpoint, address: &str) -> bool {
     let address = address.trim();
-    address == endpoint.address
-        || address.starts_with(&format!("{}:", endpoint.address))
-        || address == format!("[{}]", endpoint.address)
-        || address.starts_with(&format!("[{}]:", endpoint.address))
+    let Ok(socket) = endpoint.socket(false) else {
+        return false;
+    };
+    if let Ok(requested) = address.parse::<SocketAddr>() {
+        return requested.ip().to_canonical() == socket.ip().to_canonical()
+            && match (requested, socket) {
+                (SocketAddr::V6(a), SocketAddr::V6(b)) => a.scope_id() == b.scope_id(),
+                _ => true,
+            };
+    }
+    let host = address
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(address);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return ip.to_canonical() == socket.ip().to_canonical();
+    }
+    host == endpoint.address
 }
 impl Endpoint {
     pub fn socket(&self, quic: bool) -> AppResult<SocketAddr> {
@@ -278,10 +292,7 @@ pub fn valid_id(id: &str) -> bool {
     crate::identity::node_identity::is_node_id(id)
 }
 fn retain_previous_address(endpoint: &Endpoint, now: i64) -> bool {
-    endpoint.socket(false).is_ok_and(|a| match a.ip() {
-        IpAddr::V4(_) => true,
-        IpAddr::V6(v) => v.to_ipv4_mapped().is_some(),
-    }) && address_is_recent(endpoint, now)
+    endpoint.tcp_port != 0 && endpoint.socket(false).is_ok() && address_is_recent(endpoint, now)
 }
 
 fn address_is_recent(endpoint: &Endpoint, now: i64) -> bool {
@@ -292,7 +303,7 @@ fn peer_expired(peer: &Peer, now: i64) -> bool {
     !peer
         .endpoints
         .iter()
-        .any(|endpoint| address_is_recent(endpoint, now))
+        .any(|endpoint| retain_previous_address(endpoint, now))
 }
 
 pub fn address(ip: IpAddr) -> String {

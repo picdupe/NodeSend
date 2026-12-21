@@ -246,6 +246,7 @@
     "cancelFavorite": "お気に入りを解除"
   },
   "network": {
+    "peerAddressUnavailable": "このデバイスのアドレスは現在利用できません。相手側で NodeSend が起動していることを確認し、アドレスを確認してから再試行してください。",
     "loadingService": "ローカルサービスに接続中…",
     "localServiceMissing": "NodeSend のローカルサービスに接続できません。デスクトップアプリを開いてください。",
     "viewReason": "詳細を表示",

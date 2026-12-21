@@ -28,6 +28,9 @@ export function errorText(error: unknown): string {
   }
   const raw = typeof detail === 'object' && detail && 'message' in detail ? String(detail.message) : String(detail);
   const code = typeof detail === 'object' && detail && 'code' in detail ? String(detail.code) : '';
+  if (raw.includes('Requested peer address is no longer available:')) {
+    return i18next.t('network.peerAddressUnavailable', { ns: 'common' });
+  }
   if (raw.includes('SHARE_PATH_PROTOCOL_EXISTS')) {
     return i18next.t('shares.duplicatePathProtocol', { ns: 'errors' });
   }
