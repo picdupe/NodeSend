@@ -21,7 +21,7 @@ export function SendPanel({ status, refresh, onSent, favorites, favoriteError, o
   const [cancellingPreflight, setCancellingPreflight] = useState(false);
   const [error, setError] = useState('');
   const [dragging, setDragging] = useState(false);
-  const [publicPrompt, setPublicPrompt] = useState(false);
+  const [publicPeerId, setPublicPeerId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [contextPeer, setContextPeer] = useState<string | null>(null);
   const [textDialog, setTextDialog] = useState<'text' | null>(null);
@@ -105,8 +105,8 @@ export function SendPanel({ status, refresh, onSent, favorites, favoriteError, o
     const selectedPeer = status.peers.find(peer => peer.node_id === targetPeerId);
     if (!selectedPeer) { setError(t('send.noPeerFound')); return; }
     setPreflighting(true); setPreflightPeerId(targetPeerId); setError('');
-    try { const id = await sendFiles(targetPeerId, paths, verifyHash, allowPublic); setPaths([]); await refresh(); onSent(id); }
-    catch (e) { if (!allowPublic && publicPathRejected(e)) { setPublicAddress(publicPathAddress(e)); setPublicPrompt(true); } else { setPublicPrompt(false); setError(errorText(e)); } }
+    try { const id = await sendFiles(targetPeerId, paths, verifyHash, allowPublic); setPublicPeerId(null); setPaths([]); await refresh(); onSent(id); }
+    catch (e) { if (!allowPublic && publicPathRejected(e)) { setPublicAddress(publicPathAddress(e)); setPublicPeerId(targetPeerId); } else { setPublicPeerId(null); setError(errorText(e)); } }
     finally { setPreflighting(false); setPreflightPeerId(null); setCancellingPreflight(false); }
   }
   async function cancelPreflight() {
@@ -189,6 +189,6 @@ export function SendPanel({ status, refresh, onSent, favorites, favoriteError, o
     })()}
     {textDialog === 'text' && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setTextDialog(null); }}><section className="modal surface" role="dialog" aria-modal="true" aria-labelledby="text-dialog-title"><div className="modal-heading"><div><span className="eyebrow">SEND TEXT</span><h2 id="text-dialog-title">{t('send.textTitle')}</h2></div><button type="button" className="icon-button" aria-label={t('common:actions.close')} onClick={() => setTextDialog(null)}><Icon name="close" /></button></div><textarea className="text-entry" autoFocus value={textDraft} onChange={event => setTextDraft(event.target.value)} placeholder={t('send.textPlaceholder')} rows={6} /><div className="modal-actions"><button type="button" onClick={() => setTextDialog(null)}>{t('common:actions.cancel')}</button><button type="button" className="primary" disabled={!textDraft.trim()} onClick={() => void confirmText()}>{t('send.addText')}</button></div></section></div>}
 
-    {publicPrompt && <PublicPathPrompt address={publicAddress} busy={busy} error="" onCancel={() => setPublicPrompt(false)} onConfirm={() => void send(true)} />}
+    {publicPeerId && <PublicPathPrompt address={publicAddress} busy={busy || preflighting} error="" onCancel={() => setPublicPeerId(null)} onConfirm={() => void send(true, publicPeerId)} />}
   </div>;
 }

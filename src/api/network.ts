@@ -31,6 +31,9 @@ export function errorText(error: unknown): string {
   if (raw.includes('Requested peer address is no longer available:')) {
     return i18next.t('network.peerAddressUnavailable', { ns: 'common' });
   }
+  if (raw.includes('Could not connect to this device. Make sure NodeSend is open')) {
+    return i18next.t('network.peerConnectionFailed', { ns: 'common' });
+  }
   if (raw.includes('SHARE_PATH_PROTOCOL_EXISTS')) {
     return i18next.t('shares.duplicatePathProtocol', { ns: 'errors' });
   }

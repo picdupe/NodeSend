@@ -246,6 +246,7 @@
     "cancelFavorite": "取消收藏"
   },
   "network": {
+    "peerConnectionFailed": "暂时无法连接此设备。请确认对方已打开 NodeSend，并检查网络连接后重试。",
     "peerAddressUnavailable": "此设备地址暂不可用。请确认对方已打开 NodeSend，检查地址后重试。",
     "loadingService": "正在连接本机服务…",
     "localServiceMissing": "尚未连接到 NodeSend 本机服务。请通过桌面应用打开。",

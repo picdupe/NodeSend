@@ -537,7 +537,7 @@ impl NetworkManager {
             if !allow_public {
                 if let Some(endpoint) = public_endpoint {
                     return Err(AppError::Forbidden(format!(
-                        "Public routes require explicit permission: {}",
+                        "PUBLIC_PATH_CONFIRM_REQUIRED:{}",
                         endpoint.address
                     )));
                 }

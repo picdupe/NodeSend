@@ -246,6 +246,7 @@
     "cancelFavorite": "Remove favorite"
   },
   "network": {
+    "peerConnectionFailed": "Could not connect to this device. Make sure NodeSend is open on the other device, check the network connection, and try again.",
     "peerAddressUnavailable": "This device address is unavailable. Make sure NodeSend is open on the other device, then check the address and try again.",
     "loadingService": "Connecting to the local service…",
     "localServiceMissing": "NodeSend local service is unavailable. Open the desktop app to continue.",

@@ -246,6 +246,7 @@
     "cancelFavorite": "取消收藏"
   },
   "network": {
+    "peerConnectionFailed": "暫時無法連線至此裝置。請確認對方已開啟 NodeSend，並檢查網路連線後再試一次。",
     "peerAddressUnavailable": "此裝置位址暫時無法使用。請確認對方已開啟 NodeSend，檢查位址後再試一次。",
     "loadingService": "正在連線到本機服務…",
     "localServiceMissing": "尚未連線到 NodeSend 本機服務。請透過桌面應用程式開啟。",
