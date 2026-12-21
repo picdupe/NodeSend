@@ -35,6 +35,14 @@ fn main() {
                 return;
             }
             tracing::info!("GUI instance lock acquired");
+            #[cfg(windows)]
+            {
+                // The updater restarts this entry directly, bypassing launch_gui.
+                if let Err(error) = nodesend_lib::process_host::prepare_windows_gui() {
+                    tracing::error!(%error, "Cannot open NodeSend because the background service did not start");
+                    std::process::exit(1);
+                }
+            }
             nodesend_lib::run();
         }
         _ if nodesend_lib::cli::is_cli_invocation() => {

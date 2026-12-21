@@ -331,6 +331,13 @@ fn runtime(work: impl std::future::Future<Output = Result<(), String>>) -> i32 {
     }
 }
 
+#[cfg(windows)]
+pub fn prepare_windows_gui() -> Result<(), String> {
+    tokio::runtime::Runtime::new()
+        .map_err(|error| error.to_string())?
+        .block_on(ensure_service())
+}
+
 pub fn launch_gui() -> i32 {
     runtime(async {
         ensure_service().await?;
