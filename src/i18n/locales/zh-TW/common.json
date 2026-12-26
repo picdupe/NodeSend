@@ -246,6 +246,8 @@
     "cancelFavorite": "取消收藏"
   },
   "network": {
+    "reciprocalPeerAddressLimit": "裝置已新增至本機，但對方儲存的本機位址已達上限，無法新增這個位址。",
+    "reciprocalRegistrationUnconfirmed": "裝置已新增至本機，但無法確認對方已新增本機。請確認對方使用支援雙向新增的版本後再試一次。",
     "peerConnectionFailed": "暫時無法連線至此裝置。請確認對方已開啟 NodeSend，並檢查網路連線後再試一次。",
     "peerAddressUnavailable": "此裝置位址暫時無法使用。請確認對方已開啟 NodeSend，檢查位址後再試一次。",
     "loadingService": "正在連線到本機服務…",

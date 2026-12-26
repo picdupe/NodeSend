@@ -439,7 +439,7 @@ pub fn run_web_download(uri: String) -> i32 {
                 quic_port,
                 source: "web_share".into(),
                 last_seen: chrono::Utc::now().timestamp(),
-                error: None,
+                error: None, presence_offline_since: None, presence_probe_at: None, presence_online: false, presence_verified: false, presence_revision: 0, mdns_seen: None,
             },
             "shareId": share_id,
             "path": path,

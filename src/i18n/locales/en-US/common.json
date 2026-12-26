@@ -246,6 +246,8 @@
     "cancelFavorite": "Remove favorite"
   },
   "network": {
+    "reciprocalPeerAddressLimit": "The device was added locally, but the other device has reached its address limit for this device.",
+    "reciprocalRegistrationUnconfirmed": "The device was added locally, but the other device did not confirm adding this one. Check that it supports mutual device registration and try again.",
     "peerConnectionFailed": "Could not connect to this device. Make sure NodeSend is open on the other device, check the network connection, and try again.",
     "peerAddressUnavailable": "This device address is unavailable. Make sure NodeSend is open on the other device, then check the address and try again.",
     "loadingService": "Connecting to the local service…",

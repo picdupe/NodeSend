@@ -246,6 +246,8 @@
     "cancelFavorite": "取消收藏"
   },
   "network": {
+    "reciprocalPeerAddressLimit": "设备已添加到本机，但对方保存的本机地址已达上限，无法添加这个地址。",
+    "reciprocalRegistrationUnconfirmed": "设备已添加到本机，但未能确认对方已添加本机。请确认对方使用支持双向添加的版本，然后重试。",
     "peerConnectionFailed": "暂时无法连接此设备。请确认对方已打开 NodeSend，并检查网络连接后重试。",
     "peerAddressUnavailable": "此设备地址暂不可用。请确认对方已打开 NodeSend，检查地址后重试。",
     "loadingService": "正在连接本机服务…",

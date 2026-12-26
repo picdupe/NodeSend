@@ -246,6 +246,8 @@
     "cancelFavorite": "お気に入りを解除"
   },
   "network": {
+    "reciprocalPeerAddressLimit": "この端末にデバイスを追加しましたが、相手側ではこの端末のアドレス数が上限に達しています。",
+    "reciprocalRegistrationUnconfirmed": "この端末にデバイスを追加しましたが、相手側での追加を確認できませんでした。相互登録に対応するバージョンか確認して再試行してください。",
     "peerConnectionFailed": "このデバイスに接続できません。相手側で NodeSend が起動していることと、ネットワーク接続を確認してから再試行してください。",
     "peerAddressUnavailable": "このデバイスのアドレスは現在利用できません。相手側で NodeSend が起動していることを確認し、アドレスを確認してから再試行してください。",
     "loadingService": "ローカルサービスに接続中…",

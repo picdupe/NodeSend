@@ -110,27 +110,32 @@ pub struct Listeners {
     pub tcp_port: u16,
     pub quic_port: u16,
 }
+fn bind_tcp(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let tcp = Socket::new(
+        if addr.is_ipv6() {
+            Domain::IPV6
+        } else {
+            Domain::IPV4
+        },
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    if addr.is_ipv6() {
+        tcp.set_only_v6(false)?;
+    }
+    tcp.set_nonblocking(true)?;
+    tcp.bind(&addr.into())?;
+    tcp.listen(128)?;
+    let std_tcp: std::net::TcpListener = tcp.into();
+    TcpListener::from_std(std_tcp)
+}
+
 pub fn bind(app: &AppService, addr: SocketAddr) -> AppResult<Listeners> {
     {
         use socket2::{Domain, Protocol, Socket, Type};
-        let tcp = Socket::new(
-            if addr.is_ipv6() {
-                Domain::IPV6
-            } else {
-                Domain::IPV4
-            },
-            Type::STREAM,
-            Some(Protocol::TCP),
-        )?;
-        if addr.is_ipv6() {
-            tcp.set_only_v6(false)?;
-        }
-        tcp.set_nonblocking(true)?;
-        tcp.bind(&addr.into())?;
-        tcp.listen(128)?;
-        let std_tcp: std::net::TcpListener = tcp.into();
-        let tcp_port = std_tcp.local_addr()?.port();
-        let tcp = TcpListener::from_std(std_tcp)?;
+        let tcp = bind_tcp(addr)?;
+        let tcp_port = tcp.local_addr()?.port();
         let udp = Socket::new(
             if addr.is_ipv6() {
                 Domain::IPV6
@@ -209,6 +214,76 @@ fn quic_options() -> Arc<quinn::TransportConfig> {
 fn other(e: impl std::fmt::Display) -> AppError {
     AppError::Other(e.to_string())
 }
+pub(super) enum PresenceProbe {
+    Online(tokio_rustls::client::TlsStream<TcpStream>),
+    Refused,
+    Busy,
+    Unconfirmed,
+}
+
+pub(super) async fn probe_presence(
+    app: &AppService,
+    endpoint: &Endpoint,
+    id: &str,
+) -> PresenceProbe {
+    let Ok(transfer) = endpoint.socket(false) else {
+        return PresenceProbe::Unconfirmed;
+    };
+    let address = transfer;
+    let stream = match TcpStream::connect(address).await {
+        Ok(stream) => stream,
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            return PresenceProbe::Refused;
+        }
+        Err(_) => return PresenceProbe::Unconfirmed,
+    };
+    let Ok(config) = tls::client(app, Some(id.to_owned())) else {
+        return PresenceProbe::Unconfirmed;
+    };
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let Ok(mut stream) = connector
+        .connect(
+            rustls::pki_types::ServerName::try_from("nodesend.local").unwrap(),
+            stream,
+        )
+        .await
+    else {
+        return PresenceProbe::Unconfirmed;
+    };
+    match presence_heartbeat(&mut stream).await {
+        PresenceHeartbeat::Ack => PresenceProbe::Online(stream),
+        PresenceHeartbeat::Busy => PresenceProbe::Busy,
+        PresenceHeartbeat::Failed => PresenceProbe::Unconfirmed,
+    }
+}
+
+pub(super) enum PresenceHeartbeat {
+    Ack,
+    Busy,
+    Failed,
+}
+
+pub(super) async fn presence_heartbeat(
+    stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
+) -> PresenceHeartbeat {
+    if protocol::write_frame(
+        stream,
+        &Request::Presence {
+            version: protocol::VERSION,
+        },
+    )
+    .await
+    .is_err()
+    {
+        return PresenceHeartbeat::Failed;
+    }
+    match protocol::read_frame(stream).await {
+        Ok(Response::Ack) => PresenceHeartbeat::Ack,
+        Ok(Response::Error { message }) if message == "PRESENCE_BUSY" => PresenceHeartbeat::Busy,
+        _ => PresenceHeartbeat::Failed,
+    }
+}
+
 pub async fn connect(
     app: &AppService,
     endpoint: &Endpoint,
@@ -576,6 +651,8 @@ pub async fn serve(listeners: Listeners, transfers: Arc<TransferService>, peers:
         }
     };
     let slots = Arc::new(Semaphore::new(crate::tuning::MAX_SESSIONS));
+    let handshakes = Arc::new(Semaphore::new(crate::tuning::MAX_SESSIONS));
+    let presence = Arc::new(Semaphore::new(crate::tuning::MAX_SESSIONS));
     let mut children = tokio::task::JoinSet::new();
     let ports = (listeners.tcp_port, listeners.quic_port);
     loop {
@@ -584,7 +661,7 @@ pub async fn serve(listeners: Listeners, transfers: Arc<TransferService>, peers:
             Some(_) = children.join_next(), if !children.is_empty() => {}
             result = listeners.tcp.accept() => {
                 let Ok((stream, remote)) = result else { break };
-                match acquire_slot(&slots, SessionKind::Tcp, remote) {
+                match acquire_slot(&handshakes, SessionKind::Tcp, remote) {
                     Some(permit) => {
                         let state = SessionState {
                             acceptor: acceptor.clone(),
@@ -592,9 +669,10 @@ pub async fn serve(listeners: Listeners, transfers: Arc<TransferService>, peers:
                             peers: peers.clone(),
                             ports,
                         };
+                        let transfer_slots = slots.clone();
+                        let presence_slots = presence.clone();
                         children.spawn(async move {
-                            let _permit = permit;
-                            serve_tcp_session(state, stream, remote).await;
+                            serve_tcp_session(state, stream, remote, permit, transfer_slots, presence_slots).await;
                         });
                     }
                     None => drop(stream),
@@ -707,10 +785,93 @@ async fn register_identity(
     }
 }
 
-async fn serve_tcp_session(state: SessionState, stream: TcpStream, remote: SocketAddr) {
-    let Ok(Ok(stream)) =
+async fn serve_tcp_session(
+    state: SessionState,
+    stream: TcpStream,
+    remote: SocketAddr,
+    handshake: tokio::sync::OwnedSemaphorePermit,
+    transfer_slots: Arc<Semaphore>,
+    presence_slots: Arc<Semaphore>,
+) {
+    let Ok(Ok(mut stream)) =
         tokio::time::timeout(crate::tuning::ACCEPT_TIMEOUT, state.acceptor.accept(stream)).await
     else {
+        return;
+    };
+    let Ok(mut first) = protocol::read_frame::<_, Request>(&mut stream).await else {
+        return;
+    };
+    drop(handshake);
+    if matches!(first, Request::Presence { .. }) {
+        let Ok(_permit) = presence_slots.try_acquire_owned() else {
+            let _ = protocol::write_frame(
+                &mut stream,
+                &Response::Error {
+                    message: "PRESENCE_BUSY".into(),
+                },
+            )
+            .await;
+            return;
+        };
+        let Some(id) = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .and_then(|cert| tls::certificate_node_id(cert.as_ref()).ok())
+        else {
+            return;
+        };
+        let Some(lease) = state.peers.claim_presence(&id, true) else {
+            let _ = protocol::write_frame(
+                &mut stream,
+                &Response::Error {
+                    message: "PRESENCE_BUSY".into(),
+                },
+            )
+            .await;
+            return;
+        };
+        loop {
+            if !matches!(first, Request::Presence { version } if version == protocol::VERSION) {
+                return;
+            }
+            let busy = state.transfers.has_presence_blocking_tasks();
+            let response = if busy {
+                Response::Error {
+                    message: "PRESENCE_BUSY".into(),
+                }
+            } else {
+                Response::Ack
+            };
+            if protocol::write_frame(&mut stream, &response).await.is_err() || busy {
+                return;
+            }
+            let next = tokio::select! {
+                next = protocol::read_frame(&mut stream) => next,
+                _ = lease.token.cancelled() => return,
+                _ = async {
+                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+                    loop {
+                        tick.tick().await;
+                        if state.transfers.has_presence_blocking_tasks() {
+                            break;
+                        }
+                    }
+                } => {
+                    let _ = protocol::write_frame(&mut stream, &Response::Error {
+                        message: "PRESENCE_BUSY".into(),
+                    }).await;
+                    return;
+                }
+            };
+            let Ok(next) = next else {
+                return;
+            };
+            first = next;
+        }
+    }
+    let Some(_permit) = acquire_slot(&transfer_slots, SessionKind::Tcp, remote) else {
         return;
     };
     let certificates = stream
@@ -741,6 +902,7 @@ async fn serve_tcp_session(state: SessionState, stream: TcpStream, remote: Socke
         remote,
         state.ports.0,
         state.ports.1,
+        Some(first),
     )
     .await;
 }
@@ -783,6 +945,7 @@ async fn serve_quic_session(state: SessionState, incoming: quinn::Incoming, remo
         remote,
         state.ports.0,
         state.ports.1,
+        None,
     )
     .await;
 }
@@ -793,8 +956,13 @@ async fn finish_session(
     remote: SocketAddr,
     tcp_port: u16,
     quic_port: u16,
+    first: Option<Request>,
 ) {
-    if let Err(error) = session(channel, transfers, peers, remote, tcp_port, quic_port).await {
+    if let Err(error) = session(
+        channel, transfers, peers, remote, tcp_port, quic_port, first,
+    )
+    .await
+    {
         tracing::debug!(peer_id = %channel.peer_id, transport = channel.kind, %remote, %error, "Native session ended");
     }
     let _ = tokio::time::timeout(
@@ -808,11 +976,15 @@ async fn session(
     channel: &mut Channel,
     transfers: std::sync::Arc<TransferService>,
     peers: std::sync::Arc<PeerStore>,
-    _remote: SocketAddr,
+    remote: SocketAddr,
     tcp_port: u16,
     quic_port: u16,
+    first: Option<Request>,
 ) -> AppResult<()> {
-    let request: Request = protocol::read_frame(&mut *channel.reader)
+    let request: Request = if let Some(first) = first {
+        first
+    } else {
+        protocol::read_frame(&mut *channel.reader)
         .await
         .map_err(|error| {
             tracing::warn!(
@@ -822,7 +994,8 @@ async fn session(
                 "Transport channel established, but failed to read the first NodeSend HELLO request"
             );
             error
-        })?;
+        })?
+    };
     let (peer_name, peer_device_type) = match request {
         Request::Hello {
             version,
@@ -914,6 +1087,41 @@ async fn session(
                 let id = transfers.task_id_for_peer_wire(&channel.peer_id, id)?;
                 protocol::write_frame(&mut *channel.writer, &Response::Ack).await?;
                 return super::state::serve(channel, transfers, peers, &id, *last_revision).await;
+            }
+            Request::RegisterPeer {
+                tcp_port,
+                quic_port,
+            } => {
+                if *tcp_port == 0 || channel.peer_id == transfers.app.identity.node_id {
+                    return Err(AppError::BadRequest("Invalid peer registration".into()));
+                }
+                let registered = peers.upsert(
+                    channel.peer_id.clone(),
+                    peer_name.clone(),
+                    vec![Endpoint {
+                        address: super::endpoint_address(remote),
+                        tcp_port: *tcp_port,
+                        quic_port: *quic_port,
+                        source: "peer-registration".into(),
+                        last_seen: chrono::Utc::now().timestamp(),
+                        error: None,
+                        presence_offline_since: None,
+                        presence_probe_at: None,
+                        presence_online: false,
+                        presence_verified: false,
+                        presence_revision: 0,
+                        mdns_seen: None,
+                    }],
+                    true,
+                );
+                let response = match registered {
+                    Ok(()) => Response::Ack,
+                    Err(error) => Response::Error {
+                        message: error.to_string(),
+                    },
+                };
+                protocol::write_frame(&mut *channel.writer, &response).await?;
+                continue;
             }
             Request::Addresses => {
                 let addresses = if_addrs::get_if_addrs()?
@@ -1190,6 +1398,8 @@ fn request_label(request: &Request) -> &'static str {
         Request::SourceIssue { .. } => "SourceIssue",
         Request::SkipFile { .. } => "SkipFile",
         Request::Addresses => "Addresses",
+        Request::Presence { .. } => "Presence",
+        Request::RegisterPeer { .. } => "RegisterPeer",
         Request::Hello { .. } => "Hello",
         Request::Offer { .. } => "Offer",
         Request::Reconnect { .. } => "Reconnect",

@@ -151,6 +151,15 @@ impl NetworkManager {
             server: Mutex::new(Some(server)),
             preflights: Mutex::new(HashMap::new()),
         });
+        tokio::spawn(save_pending_presence(
+            manager.peers.clone(),
+            manager.transfers.shutdown.clone(),
+        ));
+        tokio::spawn(monitor_manual_peers(
+            manager.app.clone(),
+            manager.peers.clone(),
+            manager.transfers.clone(),
+        ));
         for task in manager
             .transfers
             .snapshots()
@@ -316,7 +325,7 @@ impl NetworkManager {
             {
                 Ok(mut channel) => {
                     let handshake = transport::hello(&mut channel, &self.app).await;
-                    let (channel, (name, _device_type, tcp_port, quic_port)) = match handshake {
+                    let (mut channel, (name, _device_type, tcp_port, quic_port)) = match handshake {
                         Ok(result) => (channel, result),
                         Err(error) if channel.kind == "quic" => {
                             tracing::warn!(
@@ -393,6 +402,24 @@ impl NetworkManager {
                         }],
                         true,
                     )?;
+                    let registration = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        channel.request(&protocol::Request::RegisterPeer {
+                            tcp_port: self.tcp_port,
+                            quic_port: self.quic_port,
+                        }),
+                    )
+                    .await;
+                    if matches!(&registration, Ok(Err(AppError::Other(message))) if message.contains("RECIPROCAL_PEER_ADDRESS_LIMIT"))
+                    {
+                        return Err(AppError::Conflict("RECIPROCAL_PEER_ADDRESS_LIMIT".into()));
+                    }
+                    if !matches!(registration, Ok(Ok(protocol::Response::Ack))) {
+                        tracing::debug!(peer_id = %node_id, "Peer did not acknowledge reciprocal registration");
+                        return Err(AppError::Other(
+                            "RECIPROCAL_PEER_REGISTRATION_UNCONFIRMED".into(),
+                        ));
+                    }
                     tracing::info!(peer_id = %node_id, "Device added");
                     return self.peers.get(&node_id);
                 }
@@ -921,6 +948,233 @@ impl NetworkManager {
     }
 }
 
+async fn monitor_manual_peers(
+    app: Arc<AppService>,
+    peers: Arc<PeerStore>,
+    transfers: Arc<TransferService>,
+) {
+    let mut probes = tokio::task::JoinSet::new();
+    let mut active = std::collections::HashSet::new();
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            _ = transfers.shutdown.cancelled() => break,
+            Some(result) = probes.join_next(), if !probes.is_empty() => {
+                match result {
+                    Ok(id) => { active.remove(&id); }
+                    Err(_) => {
+                        probes.abort_all();
+                        while probes.join_next().await.is_some() {}
+                        active.clear();
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                if transfers.has_presence_blocking_tasks() {
+                    probes.abort_all();
+                    while probes.join_next().await.is_some() {}
+                    active.clear();
+                    continue;
+                }
+                for mut peer in peers.manual_peers() {
+                    if active.contains(&peer.node_id) { continue; }
+                    peer.endpoints.retain(|ep| ep.probe_due());
+                    if peer.endpoints.is_empty() { continue; }
+                    peer.endpoints.sort_by_key(|ep| (!ep.presence_online, !ep.is_manual(), std::cmp::Reverse(ep.last_seen)));
+                    active.insert(peer.node_id.clone());
+                    let app = app.clone();
+                    let peers = peers.clone();
+                    let transfers = transfers.clone();
+                    probes.spawn(async move {
+                        let Some(lease) = peers.claim_presence(&peer.node_id, false) else { return peer.node_id; };
+                        let mut candidates = peer.endpoints;
+                        let mut attempted = std::collections::HashSet::new();
+                        while let Some(endpoint) = candidates.into_iter().find(|ep| {
+                            attempted.insert((ep.address.clone(), ep.tcp_port))
+                        }) {
+                            if transfers.has_presence_blocking_tasks()
+                                { break; }
+                            let next = tokio::select! {
+                                _ = lease.token.cancelled() => false,
+                                next = async {
+                                    if !peers.manual_endpoint_exists(&peer.node_id, &endpoint) {
+                                        return true;
+                                    }
+                                    monitor_manual_endpoint(&app, &peers, &transfers, &peer.node_id, &endpoint).await
+                                } => next,
+                            };
+                            if !next { break; }
+                            candidates = peers.manual_peers().into_iter()
+                                .find(|candidate| candidate.node_id == peer.node_id)
+                                .map(|candidate| candidate.endpoints)
+                                .unwrap_or_default();
+                            candidates.retain(|ep| ep.probe_due());
+                            candidates.sort_by_key(|ep| (!ep.presence_online, !ep.is_manual(), std::cmp::Reverse(ep.last_seen)));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        peer.node_id
+                    });
+                }
+            }
+        }
+    }
+}
+
+async fn monitor_manual_endpoint(
+    app: &AppService,
+    peers: &PeerStore,
+    transfers: &TransferService,
+    id: &str,
+    endpoint: &Endpoint,
+) -> bool {
+    use transport::{PresenceHeartbeat, PresenceProbe};
+    let mut current = endpoint.clone();
+    let mut connected = false;
+    let mut confirmed_stream = None;
+    'probe: loop {
+        let endpoint = &current;
+        if transfers.has_presence_blocking_tasks() {
+            return false;
+        }
+        if !peers.presence_probe_is_current(id, endpoint) {
+            return true;
+        }
+        let result = if let Some(stream) = confirmed_stream.take() {
+            PresenceProbe::Online(stream)
+        } else {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                transport::probe_presence(app, endpoint, id),
+            )
+            .await
+            .unwrap_or(PresenceProbe::Unconfirmed)
+        };
+        if transfers.has_presence_blocking_tasks() || matches!(&result, PresenceProbe::Busy) {
+            return false;
+        }
+        if !peers.presence_probe_is_current(id, endpoint) {
+            return true;
+        }
+        match result {
+            PresenceProbe::Online(mut stream) => {
+                connected = true;
+                if let Err(error) = peers.update_presence(id, endpoint, true, false) {
+                    tracing::warn!(%error, %id, "Could not save device presence");
+                }
+                loop {
+                    tokio::time::sleep(protocol::IO_TIMEOUT / 3).await;
+                    if transfers.has_presence_blocking_tasks() {
+                        return false;
+                    }
+                    if !peers.manual_endpoint_exists(id, endpoint) {
+                        peers.clear_presence(id, endpoint);
+                        return false;
+                    }
+                    match transport::presence_heartbeat(&mut stream).await {
+                        PresenceHeartbeat::Ack => {}
+                        PresenceHeartbeat::Busy => return false,
+                        PresenceHeartbeat::Failed => break,
+                    }
+                }
+                // Refresh the revision advanced by the successful connection.
+                let Some(latest) = peers
+                    .manual_peers()
+                    .into_iter()
+                    .find(|peer| peer.node_id == id)
+                    .and_then(|peer| {
+                        peer.endpoints.into_iter().find(|ep| {
+                            ep.address == endpoint.address
+                                && ep.tcp_port == endpoint.tcp_port
+                                && ep.probe_due()
+                        })
+                    })
+                else {
+                    return true;
+                };
+                current = latest;
+            }
+            PresenceProbe::Busy => return false,
+            PresenceProbe::Unconfirmed => {
+                // A lost busy response, timeout or handshake error is inconclusive.
+                let _ = peers.defer_presence_probe(id, endpoint, connected);
+                return true;
+            }
+            PresenceProbe::Refused => {
+                let remove = !connected
+                    && endpoint.presence_verified
+                    && endpoint.presence_offline_since.is_some()
+                    && endpoint.probe_due();
+                if remove {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    if transfers.has_presence_blocking_tasks()
+                        || !peers.presence_probe_is_current(id, endpoint)
+                    {
+                        return false;
+                    }
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        transport::probe_presence(app, endpoint, id),
+                    )
+                    .await
+                    {
+                        Ok(PresenceProbe::Refused) => {}
+                        Ok(PresenceProbe::Busy) => return false,
+                        Ok(PresenceProbe::Online(stream)) => {
+                            confirmed_stream = Some(stream);
+                            continue;
+                        }
+                        _ => {
+                            if !transfers.has_presence_blocking_tasks()
+                                && peers.presence_probe_is_current(id, endpoint)
+                            {
+                                let _ = peers.defer_presence_probe(id, endpoint, false);
+                            }
+                            return true;
+                        }
+                    }
+                }
+                loop {
+                    if transfers.has_presence_blocking_tasks() {
+                        return false;
+                    }
+                    if remove && !peers.presence_probe_is_current(id, endpoint) {
+                        return true;
+                    }
+                    match peers.update_presence(id, endpoint, false, remove) {
+                        Ok(()) => return true,
+                        Err(error) => {
+                            tracing::warn!(%error, %id, "Could not save device presence");
+                            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                            if remove {
+                                if transfers.has_presence_blocking_tasks()
+                                    || !peers.presence_probe_is_current(id, endpoint)
+                                {
+                                    return false;
+                                }
+                                continue 'probe;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn save_pending_presence(peers: Arc<PeerStore>, stop: CancellationToken) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => {
+                peers.retry_pending_presence_saves();
+                break;
+            }
+            _ = tick.tick() => peers.retry_pending_presence_saves(),
+        }
+    }
+}
+
 async fn refresh_send_addresses(
     app: Arc<AppService>,
     peers: Arc<PeerStore>,
@@ -975,6 +1229,12 @@ async fn refresh_send_addresses(
             source: "send-refresh".into(),
             last_seen: chrono::Utc::now().timestamp(),
             error: None,
+            presence_offline_since: None,
+            presence_probe_at: None,
+            presence_online: false,
+            presence_verified: false,
+            presence_revision: 0,
+            mdns_seen: None,
         };
         if !allow_public && !transport::is_local(ip) {
             endpoint.error =
@@ -1025,6 +1285,12 @@ async fn resolve_manual_endpoints(node_id: &str, input: &str) -> AppResult<Vec<E
                 source: "manual".into(),
                 last_seen: chrono::Utc::now().timestamp(),
                 error: None,
+                presence_offline_since: None,
+                presence_probe_at: None,
+                presence_online: false,
+                presence_verified: false,
+                presence_revision: 0,
+                mdns_seen: None,
             })
             .collect();
         tracing::info!(
@@ -1058,6 +1324,12 @@ async fn resolve_manual_endpoints(node_id: &str, input: &str) -> AppResult<Vec<E
                     source: "manual-discovery".into(),
                     last_seen: chrono::Utc::now().timestamp(),
                     error: None,
+                    presence_offline_since: None,
+                    presence_probe_at: None,
+                    presence_online: false,
+                    presence_verified: false,
+                    presence_revision: 0,
+                    mdns_seen: None,
                 });
             }
         }
@@ -1095,6 +1367,12 @@ async fn resolve_manual_endpoints(node_id: &str, input: &str) -> AppResult<Vec<E
             source: "manual-fallback".into(),
             last_seen: chrono::Utc::now().timestamp(),
             error: None,
+            presence_offline_since: None,
+            presence_probe_at: None,
+            presence_online: false,
+            presence_verified: false,
+            presence_revision: 0,
+            mdns_seen: None,
         })
         .collect::<Vec<_>>();
     if fallback.is_empty() {

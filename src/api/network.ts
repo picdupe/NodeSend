@@ -28,6 +28,12 @@ export function errorText(error: unknown): string {
   }
   const raw = typeof detail === 'object' && detail && 'message' in detail ? String(detail.message) : String(detail);
   const code = typeof detail === 'object' && detail && 'code' in detail ? String(detail.code) : '';
+  if (raw.includes('RECIPROCAL_PEER_REGISTRATION_UNCONFIRMED')) {
+    return i18next.t('network.reciprocalRegistrationUnconfirmed', { ns: 'common' });
+  }
+  if (raw.includes('RECIPROCAL_PEER_ADDRESS_LIMIT')) {
+    return i18next.t('network.reciprocalPeerAddressLimit', { ns: 'common' });
+  }
   if (raw.includes('Requested peer address is no longer available:')) {
     return i18next.t('network.peerAddressUnavailable', { ns: 'common' });
   }

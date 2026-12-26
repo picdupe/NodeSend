@@ -151,6 +151,7 @@ async fn mdns(
     let fullname = info.get_fullname().to_string();
     daemon.register(info).map_err(other)?;
     let receiver = daemon.browse(SERVICE_TYPE).map_err(other)?;
+    let mut services = std::collections::HashMap::<String, String>::new();
     crate::locks::lock(&status).mdns = true;
     loop {
         tokio::select! {
@@ -170,12 +171,28 @@ async fn mdns(
                     if id==hello.node_id{continue;}
                     let name=props.get("name").map(|v|v.val_str()).unwrap_or("NodeSend");
                     let quic=props.get("quic_port").and_then(|v|v.val_str().parse().ok()).unwrap_or(info.get_port());
-                    let endpoints=info.get_addresses().iter().flat_map(|ip|scoped_addresses(*ip)).map(|address|Endpoint{address,tcp_port:info.get_port(),quic_port:quic,source:"mdns".into(),last_seen:chrono::Utc::now().timestamp(),error:None}).collect();
-                    let _=peers.upsert(id,name.into(),endpoints,false);
+                    let endpoints=info.get_addresses().iter().flat_map(|ip|scoped_addresses(*ip)).map(|address|Endpoint{address,tcp_port:info.get_port(),quic_port:quic,source:"mdns".into(),last_seen:chrono::Utc::now().timestamp(),error:None, presence_offline_since: None, presence_probe_at: None, presence_online: false, presence_verified: false, presence_revision: 0, mdns_seen: None,}).collect();
+                    if peers.upsert(id.clone(),name.into(),endpoints,false).is_ok() {
+                        if let Some(old) = services.insert(info.get_fullname().to_ascii_lowercase(), id.clone()) {
+                            if old != id && !services.values().any(|value| value == &old) {
+                                peers.mdns_removed(&old);
+                            }
+                        }
+                    }
+                },
+                Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
+                    if let Some(id) = services.remove(&fullname.to_ascii_lowercase()) {
+                        if !services.values().any(|value| value == &id) {
+                            peers.mdns_removed(&id);
+                        }
+                    }
                 },
                 Err(_)=>break,_=>{}
             }
         }
+    }
+    for id in services.values() {
+        peers.mdns_removed(id);
     }
     let _ = daemon.unregister(&fullname);
     let _ = daemon.shutdown();
@@ -267,7 +284,7 @@ async fn udp(
                                 quic_port: item.quic_port,
                                 source: "udp".into(),
                                 last_seen: chrono::Utc::now().timestamp(),
-                                error: None,
+                                error: None, presence_offline_since: None, presence_probe_at: None, presence_online: false, presence_verified: false, presence_revision: 0, mdns_seen: None,
                             }],
                             false,
                         );

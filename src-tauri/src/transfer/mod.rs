@@ -222,6 +222,13 @@ impl TransferService {
         receive_state::spawn(Arc::clone(&service), receive_state_rx);
         Ok(service)
     }
+    pub(crate) fn has_presence_blocking_tasks(&self) -> bool {
+        self.tasks.lock_or_recover().values().any(|task| {
+            matches!(task.status.as_str(),
+                "queued" | "waiting" | "accepted" | "connecting" | "transferring" | "manual_reconnecting")
+        })
+    }
+
     pub fn snapshots(&self) -> Vec<TaskSnapshot> {
         let tasks = self
             .tasks

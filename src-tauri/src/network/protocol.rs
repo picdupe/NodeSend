@@ -126,6 +126,13 @@ impl CompletedRanges {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
+    RegisterPeer {
+        tcp_port: u16,
+        quic_port: u16,
+    },
+    Presence {
+        version: u16,
+    },
     /// 当前文件的数据已全部发送。接收端以实际收到的字节数确定文件长度。
     FileEnd {
         id: String,
