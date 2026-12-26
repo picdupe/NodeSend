@@ -7,7 +7,7 @@
 
 [package]
 name = "nodesend"
-version = "0.1.9-build.146"
+version = "0.1.9-build.147"
 default-run = "nodesend"
 description = "NodeSend 跨平台文件传输与共享 Service"
 authors = ["NodeSend"]

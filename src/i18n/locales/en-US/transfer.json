@@ -204,8 +204,8 @@
   "publicPath": {
     "title": "Public network address detected",
     "close": "Close public address notice",
-    "detail": "The connection candidates include a public address {{address}}. Continuing allows NodeSend to try it. A public address does not necessarily mean traffic goes over the internet; the actual route depends on network routing.",
-    "back": "Change address",
-    "allow": "Allow and use public address"
+    "detail": "NodeSend will try connecting to the public address{{address}}.",
+    "back": "Back",
+    "allow": "Confirm"
   }
 }

@@ -3842,7 +3842,7 @@ dependencies = [
 
 [[package]]
 name = "nodesend"
-version = "0.1.9-build.146"
+version = "0.1.9-build.147"
 dependencies = [
  "aes-gcm",
  "anyhow",
